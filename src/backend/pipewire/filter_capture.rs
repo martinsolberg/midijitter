@@ -1,8 +1,8 @@
 use super::common::{
-    CaptureData, PairedCaptureData, PairedCycleTiming, STOP_COMPLETE, STOP_NEGOTIATION_FAILURE,
-    STOP_NONE, STOP_SOURCE_GONE, STOP_STREAM_ERROR, STOP_UNSUPPORTED_FORMAT, SharedControl,
-    event_capacity, finish_capture, finish_paired_capture, link_announcement_needed,
-    pipewire_unavailable, record_cycle, spa_sequence_from_bytes,
+    CaptureData, CaptureMode, PairedCaptureData, PairedCycleTiming, STOP_COMPLETE,
+    STOP_NEGOTIATION_FAILURE, STOP_NONE, STOP_SOURCE_GONE, STOP_STREAM_ERROR,
+    STOP_UNSUPPORTED_FORMAT, SharedControl, event_capacity, finish_capture, finish_paired_capture,
+    link_announcement_needed, pipewire_unavailable, record_cycle, spa_sequence_from_bytes,
 };
 use crate::backend::{CaptureRequest, CaptureTermination, PairedCaptureRequest};
 use crate::{AppError, CaptureFile, PairedCapture};
@@ -218,13 +218,6 @@ pub(super) fn run_paired_filter_capture(
 
 pub(super) fn run_filter_capture(request: &CaptureRequest) -> Result<CaptureFile, AppError> {
     let capacity = event_capacity(&request.termination)?;
-    pw::init();
-
-    let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(pipewire_unavailable)?;
-    let context = pw::context::ContextRc::new(&main_loop, None).map_err(pipewire_unavailable)?;
-    let _core = context.connect_rc(None).map_err(pipewire_unavailable)?;
-    let raw_loop = unsafe { pw::sys::pw_main_loop_get_loop(main_loop.as_raw_ptr()) };
-
     // Ctrl-C / SIGTERM set an async-signal-safe flag; the timer below
     // observes it on the main-loop thread and quits cleanly, so the process
     // callback itself never handles signals. Registered before any raw
@@ -235,10 +228,93 @@ pub(super) fn run_filter_capture(request: &CaptureRequest) -> Result<CaptureFile
             .map_err(|error| AppError::SignalHandler(error.to_string()))?;
     }
 
-    let data_ptr: *mut CaptureData = Box::into_raw(Box::new(CaptureData::new(
-        request.termination.clone(),
-        capacity,
-    )));
+    let data = CaptureData::new(CaptureMode::Record(request.termination.clone()), capacity);
+    let target = (!request.manual_connect).then_some(request.source.node_id);
+    let (mut data, control) = with_filter(
+        data,
+        "midijitter-capture",
+        target,
+        |main_loop, _, control, _| {
+            if request.manual_connect {
+                println!("Sink: midijitter-capture:input_1  (use a patchbay to link your source)");
+            }
+
+            let started = Instant::now();
+            let liveness_bound = match request.termination {
+                CaptureTermination::DurationSeconds(seconds) => {
+                    Some(Duration::from_secs(seconds) + LIVENESS_GRACE)
+                }
+                CaptureTermination::Ticks(_) => None,
+            };
+            let manual_connect = request.manual_connect;
+            let announced = Cell::new(false);
+            let stop_loop = main_loop.clone();
+            let timer_control = Arc::clone(control);
+            let interrupted_state = std::sync::Arc::clone(&interrupted);
+            let timer = main_loop.loop_().add_timer(move |_| {
+                if timer_control.stop_reason() != STOP_NONE
+                    || interrupted_state.load(Ordering::Acquire)
+                {
+                    stop_loop.quit();
+                    return;
+                }
+                if link_announcement_needed(
+                    manual_connect,
+                    timer_control.is_streamed(),
+                    announced.get(),
+                ) {
+                    println!("Link active: recording started.");
+                    announced.set(true);
+                }
+                // Liveness bound for runs whose filter never streams (no link, hence
+                // no process callbacks): end cleanly with NoClockEvents instead of
+                // hanging. Only applies while nothing was captured, so it can never
+                // discard timestamped data.
+                if let Some(bound) = liveness_bound
+                    && timer_control.event_count() == 0
+                    && started.elapsed() >= bound
+                {
+                    timer_control.request_stop(STOP_COMPLETE);
+                    stop_loop.quit();
+                }
+            });
+            timer.update_timer(
+                Some(Duration::from_millis(1)),
+                Some(Duration::from_millis(1)),
+            );
+            main_loop.run();
+            Ok(())
+        },
+    )?;
+    finish_capture(
+        &mut data,
+        &control,
+        interrupted.load(Ordering::Acquire),
+        request,
+    )
+}
+
+/// Keep all callback storage alive until the filter is disconnected, including
+/// when the non-realtime driver fails to set up its listeners.
+pub(super) fn with_filter(
+    data: CaptureData,
+    node_name: &str,
+    target: Option<u32>,
+    drive: impl FnOnce(
+        &pw::main_loop::MainLoopRc,
+        &pw::core::CoreRc,
+        &Arc<SharedControl>,
+        *mut pw::sys::pw_filter,
+    ) -> Result<(), AppError>,
+) -> Result<(Box<CaptureData>, Arc<SharedControl>), AppError> {
+    pw::init();
+
+    let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(pipewire_unavailable)?;
+    let context = pw::context::ContextRc::new(&main_loop, None).map_err(pipewire_unavailable)?;
+    let core = context.connect_rc(None).map_err(pipewire_unavailable)?;
+    let raw_loop = unsafe { pw::sys::pw_main_loop_get_loop(main_loop.as_raw_ptr()) };
+
+    let data_ptr = Box::into_raw(Box::new(data));
     let control = Arc::new(SharedControl::new());
     let shared = Box::into_raw(Box::new(FilterShared {
         data: data_ptr,
@@ -256,9 +332,9 @@ pub(super) fn run_filter_capture(request: &CaptureRequest) -> Result<CaptureFile
     set_str(filter_props, "media.type", "Midi");
     set_str(filter_props, "media.category", "Capture");
     set_str(filter_props, "media.role", "Music");
-    set_str(filter_props, "node.name", "midijitter-capture");
+    set_str(filter_props, "node.name", node_name);
 
-    let name = CString::new("midijitter-capture").map_err(|_| {
+    let name = CString::new(node_name).map_err(|_| {
         abandon(data_ptr, shared);
         AppError::PipeWireNegotiationFailed {
             detail: "invalid filter node name".to_owned(),
@@ -296,12 +372,8 @@ pub(super) fn run_filter_capture(request: &CaptureRequest) -> Result<CaptureFile
     }
     set_str(port_props, "format.dsp", "8 bit raw midi");
     set_str(port_props, "port.name", "input_1");
-    if !request.manual_connect {
-        set_str(
-            port_props,
-            "target.object",
-            &request.source.node_id.to_string(),
-        );
+    if let Some(node) = target {
+        set_str(port_props, "target.object", &node.to_string());
     }
     let port = unsafe {
         pw::sys::pw_filter_add_port(
@@ -339,55 +411,12 @@ pub(super) fn run_filter_capture(request: &CaptureRequest) -> Result<CaptureFile
         });
     }
 
-    if request.manual_connect {
-        println!("Sink: midijitter-capture:input_1  (use a patchbay to link your source)");
-    }
-
-    let started = Instant::now();
-    let liveness_bound = match request.termination {
-        CaptureTermination::DurationSeconds(seconds) => {
-            Some(Duration::from_secs(seconds) + LIVENESS_GRACE)
-        }
-        CaptureTermination::Ticks(_) => None,
-    };
-    let manual_connect = request.manual_connect;
-    let announced = Cell::new(false);
-    let stop_loop = main_loop.clone();
-    let timer_control = Arc::clone(&control);
-    let interrupted_state = std::sync::Arc::clone(&interrupted);
-    let timer = main_loop.loop_().add_timer(move |_| {
-        if timer_control.stop_reason() != STOP_NONE || interrupted_state.load(Ordering::Acquire) {
-            stop_loop.quit();
-            return;
-        }
-        if link_announcement_needed(manual_connect, timer_control.is_streamed(), announced.get()) {
-            println!("Link active: recording started.");
-            announced.set(true);
-        }
-        // Liveness bound for runs whose filter never streams (no link, hence
-        // no process callbacks): end cleanly with NoClockEvents instead of
-        // hanging. Only applies while nothing was captured, so it can never
-        // discard timestamped data.
-        if let Some(bound) = liveness_bound
-            && timer_control.event_count() == 0
-            && started.elapsed() >= bound
-        {
-            timer_control.request_stop(STOP_COMPLETE);
-            stop_loop.quit();
-        }
-    });
-    timer.update_timer(
-        Some(Duration::from_millis(1)),
-        Some(Duration::from_millis(1)),
-    );
-    main_loop.run();
+    let result = drive(&main_loop, &core, &control, filter);
     destroy(filter, shared);
-
-    let interrupted = interrupted.load(Ordering::Acquire);
-    // SAFETY: same contract as the process callback below; the filter is
-    // disconnected and destroyed, so this is now exclusive.
-    let mut data = unsafe { Box::from_raw(data_ptr) };
-    finish_capture(&mut data, &control, interrupted, request)
+    // SAFETY: disconnect/destroy has stopped all callbacks.
+    let data = unsafe { Box::from_raw(data_ptr) };
+    result?;
+    Ok((data, control))
 }
 
 fn set_str(props: *mut pw::sys::pw_properties, key: &str, value: &str) {
@@ -560,15 +589,7 @@ fn process_filter_buffer(
     // SAFETY: capture data is owned by the callback side while the graph
     // runs; the main-loop thread only touches the Sync control block.
     let data = unsafe { &mut *shared.data };
-    record_cycle(
-        data,
-        &shared.control,
-        sequence,
-        timing.cycle_ticks,
-        timing.rate_num,
-        timing.rate_denom,
-        timing.quantum,
-    );
+    record_cycle(data, &shared.control, sequence, timing, position.clock.id);
 }
 
 /// Locates the MIDI control sequence in a dequeued filter buffer: sized-checked

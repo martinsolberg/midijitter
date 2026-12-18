@@ -135,9 +135,29 @@ pub fn format_report(capture: &CaptureFile, analysis: &AnalysisResult) -> String
         ms(analysis.fitted_period_ns)
     ));
 
+    report.push_str("\nRaw jitter (all clocks after startup)\n");
+    for (name, value) in [
+        ("Phase RMS", analysis.raw_phase.rms_ns),
+        ("Phase P99 absolute", analysis.raw_phase.p99_absolute_ns),
+        (
+            "Phase worst absolute",
+            analysis
+                .raw_phase
+                .minimum_ns
+                .abs()
+                .max(analysis.raw_phase.maximum_ns.abs()),
+        ),
+        ("Period RMS error", analysis.raw_period.rms_error_ns),
+        (
+            "Period P99 absolute",
+            analysis.raw_period.p99_absolute_error_ns,
+        ),
+    ] {
+        report.push_str(&format!("  {name:<23}{}\n", ms(value)));
+    }
     let phase = &analysis.phase;
     let has_phase = clock_events > 0;
-    report.push_str("\nPhase jitter\n");
+    report.push_str("\nPhase jitter (filtered)\n");
     report.push_str(&format!(
         "  Mean                   {}\n",
         maybe_ms(phase.mean_ns, has_phase)
@@ -181,7 +201,7 @@ pub fn format_report(capture: &CaptureFile, analysis: &AnalysisResult) -> String
 
     let period = &analysis.period;
     let has_period = has_phase && clock_events > 1;
-    report.push_str("\nPeriod jitter\n");
+    report.push_str("\nPeriod jitter (filtered)\n");
     report.push_str(&format!(
         "  Mean interval          {}\n",
         maybe_ms(period.mean_interval_ns, has_period)

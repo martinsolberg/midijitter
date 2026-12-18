@@ -1,4 +1,6 @@
 mod capture;
+#[cfg(feature = "gui")]
+pub(crate) use capture::monitor;
 mod enumerate;
 pub mod timing;
 

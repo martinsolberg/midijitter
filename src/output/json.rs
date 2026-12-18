@@ -36,6 +36,8 @@ pub fn format_json_report(
         "intercept_ns": analysis.intercept_ns,
         "phase": analysis.phase,
         "period": analysis.period,
+        "raw_phase": analysis.raw_phase,
+        "raw_period": analysis.raw_period,
         "startup": analysis.startup,
         "anomalies": analysis.anomalies,
         "exclusions": analysis.exclusions,

@@ -1,247 +1,269 @@
 # midijitter
 
-This project is an experimental, vibe coded Linux CLI tool for measuring and analyzing
-timing jitter in MIDI Clock streams. It captures MIDI 1.0 Timing Clock messages 
-(`0xF8`, 24 PPQN) with kernel/graph timing, fits an ideal clock, and reports
-phase and period jitter.
+Measure MIDI Clock jitter on Linux. Watch a clock in real time with the optional
+desktop monitor, or record timestamped events with the CLI and analyze them
+later. Both use the same clock fit and support PipeWire and ALSA RawMIDI.
 
-midijitter is an **engineering and benchmarking tool**, not a general MIDI
-utility. It measures the timing stability of MIDI Clock events as presented at
-a specific Linux measurement boundary — by default, the PipeWire application
-boundary. 
+![Demo monitor at 120 BPM showing a late clock in the raw phase trace and the raw and filtered statistics](docs/monitor.png)
 
-Be advised that this tool has been developed without in-depth knowledge of neither 
-MIDI protocol implementation nor Rust programming.
+*Five seconds of simulated MIDI Clock. The amber point is one late tick.
+Its 4.592 ms phase error dominates the raw peak but barely moves the 99th
+percentile. The filtered peak is 0.728 ms.*
 
-## What it measures
+[Build and run](#build-and-run) · [Read the statistics](#reading-the-statistics) ·
+[Record a capture](#record-a-capture) · [Handle startup bursts](#startup-bursts)
 
-The default PipeWire backend answers: *how stable is this MIDI Clock stream as
-presented to applications using PipeWire on Linux?*
+This is an experimental, AI-assisted project. The author is learning Rust
+and MIDI protocol implementation. Validate results against a known source
+before drawing conclusions about hardware.
 
-MIDI events arrive as timed control events inside a PipeWire graph cycle.
-midijitter timestamps each event from the **graph cycle position plus the
-event's offset within the cycle** — never from when the callback happens to
-execute, and never quantized to cycle boundaries. The optional ALSA RawMIDI
-backend provides a lower-level reference point, using kernel timestamped reads
-with `CLOCK_MONOTONIC_RAW`.
+## Build and run
 
-Both backends write a versioned JSON capture that preserves the raw timing
-metadata, so captures can be re-analyzed later.
-
-## Requirements
-
-- Debian GNU/Linux 13 (or any distro with recent PipeWire/ALSA), x86-64
-- PipeWire + WirePlumber (default backend)
-- Rust (current stable, e.g. via rustup) and the C dev headers:
+Use a current stable Rust toolchain and the PipeWire, ALSA, Clang and
+Fontconfig development libraries. On Debian 13 (x86-64), install them with
 
 ```bash
-sudo apt install build-essential pkg-config libpipewire-0.3-dev libspa-0.2-dev libasound2-dev
+sudo apt install build-essential pkg-config libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev libfontconfig-dev
 ```
 
-## Build
+For the CLI and desktop monitor on Wayland or X11, build with the `gui`
+feature and try the demo. It runs without a MIDI device or PipeWire daemon.
 
 ```bash
-cargo build --release
+cargo build --locked --release --features gui
+./target/release/midijitter monitor --demo
 ```
 
-The binary is `target/release/midijitter`. No JACK, desktop, or DAW required.
+For a CLI-only build, run `cargo build --locked --release`. Both builds write
+`target/release/midijitter`. The examples below assume the binary is on your
+`PATH`. From the repository root you can use `./target/release/midijitter`
+in place of `midijitter`.
 
-## Usage
+### Live monitor
 
-### List MIDI sources
+Run `midijitter monitor` and enable MIDI Clock transmission on your source.
 
-```bash
-midijitter devices                        # PipeWire sources (default)
-midijitter devices --backend alsa-raw     # ALSA RawMIDI devices (hw:card,device,subdevice)
-```
+1. Choose an **Input** and a **Window** of 2, 5, 10 or 30 seconds. Press
+   **Start**. For manual PipeWire routing, select **Manual routing** and link
+   one source to `midijitter-monitor:input_1` in your patchbay.
+2. Switch between **Phase error** and **Period error**. Select **Raw** or
+   **Filtered** to change the trace. Hover over a point to read its value.
+   The vertical scale adjusts automatically, so check the axis when comparing runs.
+3. Press **Stop** to release the port before switching inputs or changing
+   the window. **Refresh** rescans devices. Use `record` to save a capture.
 
-### Manual PipeWire capture
+The monitor waits for eight plausible intervals, then updates the fit about
+ten times a second. Statistics and counts cover the current window, up to
+4,096 clocks. A short window can hide slow tempo drift. A second of silence
+or a PipeWire clock, rate or quantum change starts a fresh window. Buffer
+overflow stops monitoring with an error.
 
-1. Find the source port id (ids shift between sessions, always re-check):
+## Reading the statistics
+
+MIDI Clock sends 24 timing messages (`0xF8`) per quarter note. At 120 BPM
+that is 48 ticks per second, or **20.833 ms between ticks**. midijitter fits
+a straight line through valid tick positions and timestamps to estimate the
+tempo and starting time. A steady 119.98 BPM clock can have almost zero jitter.
+
+**Phase error** is how early (negative) or late (positive) a tick arrived
+relative to that grid. **Period error** is the interval since the previous
+tick minus the fitted period. A positive value means a longer gap.
+
+| Display | How to read it |
+| --- | --- |
+| BPM | Tempo calculated from the fitted period at 24 ticks per quarter note. |
+| Phase RMS | Root mean square of the phase errors. Larger deviations carry more weight. |
+| Phase P99 | 99th percentile of absolute phase error. A reading of 0.200 ms means about 99% of ticks landed within ±0.200 ms of the grid. |
+| Phase peak | Largest absolute phase error. Check this alongside P99 for rare spikes. |
+| Period RMS | Root mean square of the interval errors. This shows how evenly adjacent ticks are spaced. |
+| Clocks | Received clock messages in the live window after startup, including duplicates and anomalies. |
+| Missing | Inferred skipped ticks when a gap fits a multiple of the period. No replacement events are generated. |
+| Duplicates | Ticks with a timestamp equal to or earlier than the preceding tick. Batched delivery can cause this. |
+| Anomalies | Ticks the interval classifier cannot place normally, including isolated displaced ticks. |
+
+The classifier allows a one-tick interval to vary by ±20% of the fitted
+period (about ±4.17 ms at 120 BPM). It also checks for gaps and recovery
+after a displaced tick. **Zero anomalies can coexist with a 1 ms phase
+spike.** Use the peak and the plot to spot these excursions.
+
+### Raw and filtered views
+
+Both rows use the same fitted clock. **Raw** includes every received tick
+and adjacent interval after startup. **Filtered** uses valid ticks for phase
+and only normal one-tick intervals between two valid ticks for period.
+The amber markers on the raw trace identify excluded observations.
+
+The demo adds 5 ms to one tick every ten seconds, starting at 2.5 seconds.
+Background jitter affects its exact position. In the same window shown
+above, the late tick lengthens one interval and shortens the next. That
+produces **one phase spike and two period errors**. The filtered view omits
+both affected intervals.
+
+![Period error view of the same simulated window, with one long and one short interval marked in amber](docs/monitor-period.png)
+
+## Where timestamps come from
+
+| Backend | Measurement |
+| --- | --- |
+| PipeWire (default) | The graph cycle position plus each event's frame offset. This measures timing presented to PipeWire applications. Use a running PipeWire session with a session manager such as WirePlumber. |
+| ALSA RawMIDI | Kernel-timestamped reads using `CLOCK_MONOTONIC_RAW`. Bytes in the same read share a timestamp. The monitor requires kernel timestamps. Only the CLI offers an explicit `--allow-userspace-timestamps` fallback, labeled in the capture. |
+
+A single-stream fit removes constant latency. Variable delays from the
+source, interface, USB transport and software can all affect the result.
+Separate runs cannot isolate an individual component. See the
+[measurement comparison with takt4](docs/jitter-measurement-comparison.txt)
+for the synthetic tests and their limitations.
+
+## Record a capture
 
 ```bash
 midijitter devices
-```
-
-2. Start the capture — it waits for you to create the link:
-
-```bash
-midijitter record \
-  --source "Scarlett 18i20 USB MIDI 1 (capture)" \
-  --duration 60 \
-  --output capture.json \
-  --manual-connect
-```
-
-3. In another terminal, link the source port to the exposed sink input
-(e.g. source port `114`; use the id from step 1, not this example):
-
-```bash
-pw-link 114 $(pw-cli ls Port | awk '/^\tid /{id=$2; gsub(/,/,"",id)} /port.alias = "midijitter-capture:input_1"/{print id; exit}')
-```
-
-or connect them in a patchbay such as `qpwgraph`. The app prints
-`Link active: recording started.` once the link streams. Recording ends on
-its own after `--duration`, or cleanly on `Ctrl-C`.
-
-### Raw ALSA capture
-
-```bash
 midijitter devices --backend alsa-raw
 ```
 
-```bash
-midijitter record \
-  --backend alsa-raw \
-  --source hw:2,0,0 \
-  --duration 60 \
-  --output alsa.json
-```
+For `--source`, copy the exact display name or the full identity from the
+second column. Quote names containing spaces. A bare PipeWire port ID or
+the serial number after `#` will fail to match. Recheck the list after
+reconnecting a device.
 
-### Analyze
+### PipeWire
 
 ```bash
-midijitter analyze capture.json              # human-readable report
-midijitter analyze capture.json --json       # machine-readable JSON
-midijitter analyze capture.json --csv out.csv
+midijitter record --source "MIDI Dispatch: MIDI 1 (capture)" \
+  --duration 125 --output pipewire.json
 ```
 
-`analyze` detects the capture format from `format_version`: v1 files use the
-existing single-stream report, while v2 paired files produce a paired text or
-JSON report. Pair CSV output and paired plots are intentionally deferred.
+If automatic routing captures no clocks, check that the source is sending
+clock and repeat the command with `--manual-connect`. While it waits, link
+the chosen output to `midijitter-capture:input_1` in a patchbay such as
+qpwgraph. To link from a second terminal, find the current output and input
+IDs and substitute them for the example IDs below.
 
-### Compare a live round-trip
+```bash
+pw-link -oI
+pw-link -iI
+pw-link 129 145
+```
+
+The manual recorder prints `Link active: recording started.` when the link
+streams. Verify the route with `pw-link -l`. A streaming link can still
+carry no MIDI Clock messages.
+
+### ALSA RawMIDI
+
+```bash
+midijitter record --backend alsa-raw --source hw:3,0,0 \
+  --duration 125 --output alsa.json
+```
+
+If the input is busy, stop monitoring and check for clients or ALSA
+sequencer subscriptions using that input (`aconnect -l`). Release the
+input before retrying. For either backend, use `--ticks` instead of
+`--duration` to stop after a specified number of clock messages.
+
+## Analyze a saved capture
+
+```bash
+midijitter analyze pipewire.json
+midijitter analyze pipewire.json --json > report.json
+midijitter analyze pipewire.json --csv ticks.csv
+```
+
+- **Capture JSON** preserves source and timestamp metadata, event order,
+  timestamps and recognized real-time messages. Only Clock events contribute
+  to jitter. The report counts Start, Continue and Stop separately.
+- **Text report** includes fitted BPM and period, raw and filtered jitter,
+  startup and exclusion counts, and details of the worst anomalies. Use
+  earliest and latest phase errors to distinguish early and late ticks.
+  Peak-to-peak is the difference between those extremes.
+- **Analysis JSON** includes per-clock rows and both sets of statistics.
+  `phase` and `period` are filtered, while `raw_phase` and `raw_period` include
+  all post-startup observations. Timing fields ending in `_ns` use nanoseconds.
+  Summaries include standard deviation and absolute P95 and P99 errors.
+- **CSV** gives each clock's time, tick index, ideal time, errors and
+  classifications. A valid tick can follow a gap, so check both `disposition`
+  and `interval_disposition` along with `missing_before`. The `period_error_ms`
+  field is blank for intervals excluded from the filtered statistics.
+
+Single-stream captures use format v1. Analysis rejects captures with graph
+rate or quantum transitions. The original recording remains available.
+
+### Startup bursts
+
+Opening an input can release many buffered clocks within a millisecond.
+The live monitor checks both backends for a regular cadence. Offline
+`analyze` defaults to eight consecutive plausible intervals for PipeWire
+and zero for ALSA RawMIDI. A burst can derail the default ALSA fit.
+
+For matching two-minute comparisons from the 125-second recordings above,
+skip the first five seconds and require eight plausible intervals on both
+inputs. The first tick of the confirmed run becomes tick zero. Earlier
+events remain in the file and are excluded from both statistics rows.
+
+```bash
+midijitter analyze alsa.json --startup-cadence 8 --settle 5s
+midijitter analyze pipewire.json --startup-cadence 8 --settle 5s
+```
+
+Use `--startup-cadence 8` alone to keep the first regular ticks. With
+`--startup-cadence 0`, the analyzer bypasses the entire startup check,
+including `--settle`. The `plot`, `rolling` and `compare` commands reanalyze
+the original captures using backend defaults.
+
+## Other CLI tools
+
+### Compare recordings and plot jitter
+
+Use two captures that analyze successfully with their default settings.
+If an ALSA recording starts with a burst, use the separate `analyze`
+commands above to compare the same settling period.
+
+```bash
+midijitter compare idle.json load.json
+midijitter plot pipewire.json --output-dir plots/
+midijitter rolling pipewire.json --window 5
+```
+
+`compare` shows independent runs side by side and warns about differing
+backends, interfaces, rates or versions. `plot` writes `phase.png`,
+`period.png` (actual intervals against the fitted period) and
+`phase-histogram.png`. `rolling` reports tempo over an approximate five-second
+window in this example.
+
+### Measure round-trip latency
 
 ```bash
 midijitter compare-live \
   --reference "DAW MIDI Clock" \
   --returned "Interface MIDI In" \
-  --duration 60 \
-  --output paired.json
+  --duration 60 --output paired.json
+midijitter analyze paired.json --json > paired-report.json
 ```
 
-This PipeWire-only command resolves both selectors from the same `devices`
-list, rejects an identical source selection, and records both inputs through
-one filter process callback. The reference and returned events therefore share
-one PipeWire graph clock and one common timestamp origin; they are not
-timestamped or aligned in separate captures. The completed v2 capture is saved,
-reloaded, and then passed to the same paired analyzer used by offline
-`analyze`.
+Select two distinct PipeWire sources. Both enter the same filter callback
+on a shared graph clock. The command saves a paired v2 capture, reloads it
+and reports the results. Paired analysis matches ticks and reports latency
+for valid pairs, including median, P95, range and standard deviation.
+It supports text and JSON output. CSV and plots require a single stream.
 
-The topology is two MIDI input ports (`reference` and `returned`) on the
-`midijitter-paired-capture` filter. Use stable identities when display names are
-ambiguous. A disconnected source or unavailable PipeWire daemon is reported as
-an actionable command error rather than being treated as a valid comparison.
-
-The report includes measured BPM, fitted clock period, phase jitter (RMS, σ,
-mean/median absolute, P95/P99, min/max, peak-to-peak), period jitter, and
-counts of missing/duplicate/anomalous clocks. Startup classification and
-anomaly details are also included in the text report, JSON, and CSV. Anomalous
-events are preserved in the capture and excluded from clean statistics
-explicitly. Captures with graph-rate or quantum transitions are preserved but
-rejected from analysis (v0.1).
-
-JSON and CSV retain every analyzed clock row. Each row records its event
-disposition (`Valid`, `StartupTransient`, `Duplicate`, or `Anomalous`) and its
-independent interval disposition (`Normal`, `Missing`, or `Anomalous`), plus
-`missing_before`. A missing clock is an interval property; the first event
-after a gap may still be a valid phase observation.
-
-### Plot
-
-```bash
-midijitter plot capture.json --output-dir plots/
-```
-
-Creates `phase.png` (phase error over time, zero reference),
-`period.png` (inter-clock interval with fitted-period reference), and
-`phase-histogram.png`.
-
-### Compare captures
-
-```bash
-midijitter compare capture.json alsa.json
-```
-
-Re-analyzes each capture and renders metrics side by side, warning when
-backends/interfaces/rates/versions differ. Independent runs cannot isolate a
-backend's contribution exactly — the source may vary between runs.
-
-### Synthetic testing
+### Generate a repeatable test signal
 
 ```bash
 midijitter simulate --bpm 120 --duration 60 --jitter-std 1ms --output synthetic.json
+midijitter analyze synthetic.json
 ```
 
-Generates a deterministic, versioned capture for regression testing. Supports
-periodic jitter, missing/duplicate rates, linear drift (`10ppm/s`), and a
-`--seed`.
-
-### Advanced metrics
-
-```bash
-midijitter rolling capture.json --window 5    # rolling BPM over a 5 s window
-```
-
-## Startup detection
-
-PipeWire/ALSA-seq analysis waits for eight consecutive plausible one-tick
-intervals by default before selecting the live anchor. The first event of that
-confirmed run receives tick zero; earlier events remain in the capture as
-startup transients and are excluded from fit, statistics, rolling output, and
-plots. This prevents the link-time stale backlog from becoming a phase
-extreme. Other backends do not enable cadence filtering unless requested.
-
-```bash
-midijitter analyze capture.json
-```
-
-Tune or disable cadence detection when diagnosing a capture:
-
-```bash
-midijitter analyze capture.json --startup-cadence 16
-midijitter analyze capture.json --startup-cadence 0
-```
-
-Use `--settle` as an additional lower bound when the link needs a known warm-up
-period. It does not replace cadence confirmation:
-
-```bash
-midijitter analyze capture.json --settle 1s
-```
-
-`--settle` accepts durations like `500ms` or `1s`. The report uses neutral
-terms such as `Zero/duplicate backlog`; it does not claim ALSA-seq bridge
-provenance unless the capture provides that evidence.
-
-The settle boundary is strict: a candidate cadence run must begin at or after
-`capture_start + settle`. Once the run is confirmed, all events before its
-first event are startup transients.
-
-## Interpretation notes
-
-- Constant latency is removed by the fitted clock intercept; variable latency
-  is part of the observed jitter.
-- A stable source at 119.98 BPM reports near-zero jitter — the measured tempo
-  is fitted, never assumed.
-- Missing/duplicate clocks and USB batching are part of the system under test
-  and are preserved, not smoothed away. Startup transients are excluded from
-  the benchmark population; post-startup anomalies remain visible and receive
-  a separate count and worst-residual summary.
-- Clean phase metrics use only `Valid` events. Clean period metrics require
-  both adjacent events to be `Valid`, a one-tick step, and a `Normal` interval,
-  so an anomaly cannot contaminate either neighboring period measurement.
-- Prefer RMS/P99 over peak-to-peak as the stability headline: a single
-  exceptional excursion (for example, an unfiltered startup flush) dominates
-  peak-to-peak while telling you nothing about the clock population.
+Use `--seed` to reproduce a run. The simulator also supports periodic jitter,
+missing and duplicate ticks, and linear tempo drift.
 
 ## Development
 
 ```bash
-cargo test
+cargo test --locked
+cargo test --locked --features gui
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-The capture backends live behind a `CaptureBackend` trait; analysis is fully
-independent of PipeWire and ALSA, so offline analysis works on any capture.
+The capture backends implement `CaptureBackend`. The analysis code runs
+independently of PipeWire and ALSA, so saved captures can be analyzed offline.

@@ -26,3 +26,8 @@ impl PipeWireBackend {
         filter_capture::run_paired_filter_capture(&request)
     }
 }
+
+#[cfg(feature = "gui")]
+mod monitor;
+#[cfg(feature = "gui")]
+pub(crate) use monitor::monitor;

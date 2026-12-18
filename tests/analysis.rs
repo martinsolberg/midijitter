@@ -319,3 +319,78 @@ fn transient_events_are_counted_as_excluded() {
         analysis.exclusions.excluded_from_phase_statistics >= analysis.exclusions.transient_events
     );
 }
+
+#[test]
+fn displaced_tick_keeps_its_slot_and_both_raw_intervals() {
+    let period = 20_000_000_i128;
+    for offset in [-5_000_000, 5_000_000, 11_000_000, 17_000_000] {
+        let mut times: Vec<_> = (0..240).map(|i| i * period).collect();
+        times[120] += offset;
+        let result = analyze(
+            &capture_with_clock_timestamps(&times),
+            AnalysisOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(result.exclusions.inferred_missing_ticks, 0);
+        assert_eq!(result.exclusions.anomalous_events, 1);
+        assert_eq!(result.exclusions.excluded_from_period_statistics, 2);
+        assert_eq!(result.rows[120].disposition, EventDisposition::Anomalous);
+        assert_eq!(result.rows[121].disposition, EventDisposition::Valid);
+        assert_eq!(
+            result.rows[121].interval_disposition,
+            midijitter::IntervalDisposition::Anomalous
+        );
+        assert!(
+            result
+                .rows
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r.tick_index == i as i64)
+        );
+        assert!(result.phase.rms_ns < 1.0 && result.period.rms_error_ns < 1.0);
+        assert!((result.raw_phase.rms_ns - offset.abs() as f64 / 240_f64.sqrt()).abs() < 1.0);
+        assert!(
+            (result.raw_period.rms_error_ns - offset.abs() as f64 * (2. / 239_f64).sqrt()).abs()
+                < 1.0
+        );
+    }
+}
+
+#[test]
+fn true_gap_and_delayed_clock_are_counted_separately() {
+    let mut times: Vec<i128> = (0..100).map(|i| i * 20_000_000).collect();
+    times[28] += 5_000_000;
+    times.remove(64);
+    let result = analyze(
+        &capture_with_clock_timestamps(&times),
+        AnalysisOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(result.exclusions.inferred_missing_ticks, 1);
+    assert_eq!(result.exclusions.anomalous_events, 1);
+    assert_eq!(result.rows[64].missing_before, 1);
+    assert_eq!(result.rows[64].tick_index, 65);
+    assert_eq!(result.raw_period.maximum_interval_ns, 40_000_000.);
+    assert_eq!(result.period.maximum_interval_ns, 20_000_000.);
+    assert!((result.raw_phase.maximum_ns - 5_000_000.).abs() < 1.);
+}
+
+#[test]
+fn raw_includes_duplicate_intervals_but_excludes_startup() {
+    let mut times: Vec<i128> = (0..40).map(|i| i * 20_000_000).collect();
+    times.insert(22, times[21]);
+    times.insert(0, -99_000_000);
+    let result = analyze(
+        &capture_with_clock_timestamps(&times),
+        AnalysisOptions {
+            startup_cadence: Some(8),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.startup.transient_events, 1);
+    assert_eq!(result.raw_period.minimum_interval_ns, 0.);
+    assert_eq!(result.raw_period.maximum_interval_ns, 20_000_000.);
+    assert_eq!(result.period.minimum_interval_ns, 20_000_000.);
+    assert!(result.raw_phase.rms_ns < 1.);
+}

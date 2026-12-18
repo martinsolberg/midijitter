@@ -13,6 +13,9 @@ pub struct AnalysisResult {
     pub intercept_ns: f64,
     pub phase: PhaseStatistics,
     pub period: PeriodStatistics,
+    /// All received clocks after startup, measured against the same fit.
+    pub raw_phase: PhaseStatistics,
+    pub raw_period: PeriodStatistics,
     pub exclusions: ExclusionCounts,
     pub startup: StartupSummary,
     pub anomalies: AnomalySummary,
@@ -98,6 +101,58 @@ pub struct PeriodStatistics {
     pub p99_absolute_error_ns: f64,
 }
 
+fn summarize_rows(
+    rows: &[AnalysisRow],
+    period_ns: f64,
+    raw: bool,
+) -> Result<(PhaseStatistics, PeriodStatistics), crate::AppError> {
+    let phase_errors: Vec<_> = rows
+        .iter()
+        .filter(|row| raw || is_clean_phase(row))
+        .map(|row| row.phase_error_ns)
+        .collect();
+    let intervals: Vec<_> = rows
+        .windows(2)
+        .filter(|pair| raw || is_clean_period(&pair[0], &pair[1]))
+        .map(|pair| (pair[1].timestamp_ns - pair[0].timestamp_ns) as f64)
+        .collect();
+    let period_errors: Vec<_> = intervals
+        .iter()
+        .map(|interval| interval - period_ns)
+        .collect();
+    if intervals.is_empty() {
+        return Err(crate::AppError::InvalidCapture(
+            "clock analysis requires a normal one-tick interval".to_owned(),
+        ));
+    }
+    let phase = statistics::summarize(&phase_errors);
+    let interval = statistics::summarize(&intervals);
+    let period_error = statistics::summarize(&period_errors);
+    Ok((
+        PhaseStatistics {
+            mean_ns: phase.mean,
+            standard_deviation_ns: phase.standard_deviation,
+            rms_ns: phase.rms,
+            mean_absolute_ns: phase.mean_absolute,
+            median_absolute_ns: phase.median_absolute,
+            p95_absolute_ns: phase.p95_absolute,
+            p99_absolute_ns: phase.p99_absolute,
+            minimum_ns: phase.minimum,
+            maximum_ns: phase.maximum,
+            peak_to_peak_ns: phase.maximum - phase.minimum,
+        },
+        PeriodStatistics {
+            mean_interval_ns: interval.mean,
+            standard_deviation_ns: interval.standard_deviation,
+            rms_error_ns: period_error.rms,
+            minimum_interval_ns: interval.minimum,
+            maximum_interval_ns: interval.maximum,
+            p95_absolute_error_ns: period_error.p95_absolute,
+            p99_absolute_error_ns: period_error.p99_absolute,
+        },
+    ))
+}
+
 pub(crate) fn build_result(
     indexed: &[IndexedEvent<'_>],
     fit: Fit,
@@ -122,28 +177,7 @@ pub(crate) fn build_result(
                 - (fit.intercept_ns + fit.period_ns * row.tick_index as f64),
         })
         .collect();
-    let phase_errors: Vec<_> = rows
-        .iter()
-        .filter(|row| is_clean_phase(row))
-        .map(|row| row.phase_error_ns)
-        .collect();
-    let intervals: Vec<_> = rows
-        .windows(2)
-        .filter(|pair| is_clean_period(&pair[0], &pair[1]))
-        .map(|pair| (pair[1].timestamp_ns - pair[0].timestamp_ns) as f64)
-        .collect();
-    let period_errors: Vec<_> = intervals
-        .iter()
-        .map(|interval| interval - fit.period_ns)
-        .collect();
-    if intervals.is_empty() {
-        return Err(crate::AppError::InvalidCapture(
-            "clock analysis requires a normal one-tick interval".to_owned(),
-        ));
-    }
-    let phase = statistics::summarize(&phase_errors);
-    let interval = statistics::summarize(&intervals);
-    let period_error = statistics::summarize(&period_errors);
+    let (phase, period) = summarize_rows(&rows, fit.period_ns, false)?;
     let duplicate_events = rows
         .iter()
         .filter(|row| row.disposition == EventDisposition::Duplicate)
@@ -195,31 +229,22 @@ pub(crate) fn build_result(
         })
         .max_by(|left, right| left.value_ns.abs().total_cmp(&right.value_ns.abs()));
 
+    let live = &rows[transient_events..];
+    let (raw_phase, raw_period) = if excluded_period == transient_events {
+        // Every live pair passed the filter, so the populations coincide.
+        (phase.clone(), period.clone())
+    } else {
+        summarize_rows(live, fit.period_ns, true)?
+    };
+
     Ok(AnalysisResult {
         measured_bpm: 60_000_000_000.0 / (fit.period_ns * 24.0),
         fitted_period_ns: fit.period_ns,
         intercept_ns: fit.intercept_ns,
-        phase: PhaseStatistics {
-            mean_ns: phase.mean,
-            standard_deviation_ns: phase.standard_deviation,
-            rms_ns: phase.rms,
-            mean_absolute_ns: phase.mean_absolute,
-            median_absolute_ns: phase.median_absolute,
-            p95_absolute_ns: phase.p95_absolute,
-            p99_absolute_ns: phase.p99_absolute,
-            minimum_ns: phase.minimum,
-            maximum_ns: phase.maximum,
-            peak_to_peak_ns: phase.maximum - phase.minimum,
-        },
-        period: PeriodStatistics {
-            mean_interval_ns: interval.mean,
-            standard_deviation_ns: interval.standard_deviation,
-            rms_error_ns: period_error.rms,
-            minimum_interval_ns: interval.minimum,
-            maximum_interval_ns: interval.maximum,
-            p95_absolute_error_ns: period_error.p95_absolute,
-            p99_absolute_error_ns: period_error.p99_absolute,
-        },
+        phase,
+        period,
+        raw_phase,
+        raw_period,
         exclusions: ExclusionCounts {
             non_clock_events: event_count - rows.len(),
             duplicate_events,

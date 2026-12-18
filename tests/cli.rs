@@ -110,7 +110,8 @@ fn analyze_reports_full_text_metrics_for_a_valid_capture() {
         "MIDI Clock Jitter Analysis",
         "Measured BPM",
         "Fitted period",
-        "Phase jitter",
+        "Raw jitter (all clocks after startup)",
+        "Phase jitter (filtered)",
         "RMS",
         "Standard deviation",
         "Mean absolute",
@@ -118,7 +119,7 @@ fn analyze_reports_full_text_metrics_for_a_valid_capture() {
         "P95 absolute",
         "P99 absolute",
         "Peak-to-peak",
-        "Period jitter",
+        "Period jitter (filtered)",
         "Mean interval",
         "Minimum interval",
         "Maximum interval",
@@ -152,6 +153,9 @@ fn analyze_json_output_is_machine_readable() {
         .expect("BPM should be a number");
     assert!((bpm - 120.0).abs() < 0.01, "unexpected BPM {bpm}");
     assert_eq!(report["clock_events"], 12);
+    assert!(report["raw_phase"]["rms_ns"].is_number());
+    assert_eq!(report["raw_phase"], report["phase"]);
+    assert_eq!(report["raw_period"], report["period"]);
 }
 
 #[test]

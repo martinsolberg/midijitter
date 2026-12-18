@@ -22,3 +22,6 @@ pub use capture::{
     common_timestamp_ns,
 };
 pub use error::AppError;
+
+#[cfg(feature = "gui")]
+mod monitor;

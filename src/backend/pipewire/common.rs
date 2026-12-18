@@ -34,7 +34,16 @@ pub(super) struct CaptureData {
     transitions: Vec<GraphTransition>,
     last_timing: Option<(u32, u32, u32)>,
     first_cycle_position: Option<i64>,
-    termination: CaptureTermination,
+    mode: CaptureMode,
+}
+
+pub(super) enum CaptureMode {
+    Record(CaptureTermination),
+    #[cfg(feature = "gui")]
+    Monitor {
+        sender: rtrb::Producer<Option<CapturedEvent>>,
+        clock: Option<u32>,
+    },
 }
 
 pub(super) struct PairedCaptureData {
@@ -76,7 +85,7 @@ pub(super) struct SharedControl {
 }
 
 impl CaptureData {
-    pub(super) fn new(termination: CaptureTermination, event_capacity: usize) -> Self {
+    pub(super) fn new(mode: CaptureMode, event_capacity: usize) -> Self {
         Self {
             parser: MidiParser::default(),
             events: Vec::with_capacity(event_capacity),
@@ -84,7 +93,7 @@ impl CaptureData {
             transitions: Vec::with_capacity(TRANSITION_CAPACITY),
             last_timing: None,
             first_cycle_position: None,
-            termination,
+            mode,
         }
     }
 
@@ -120,17 +129,22 @@ impl CaptureData {
     }
 
     pub(super) fn termination_reached(&self, cycle_position: i64) -> bool {
-        match self.termination {
-            CaptureTermination::Ticks(target) => self.clock_events >= target,
-            CaptureTermination::DurationSeconds(seconds) => {
-                self.first_cycle_position.is_some_and(|first| {
-                    let Some((rate_num, rate_denom, _)) = self.last_timing else {
-                        return false;
-                    };
-                    let elapsed = i128::from(cycle_position) - i128::from(first);
-                    elapsed >= i128::from(seconds) * i128::from(rate_denom) / i128::from(rate_num)
-                })
-            }
+        match self.mode {
+            #[cfg(feature = "gui")]
+            CaptureMode::Monitor { .. } => false,
+            CaptureMode::Record(ref termination) => match *termination {
+                CaptureTermination::Ticks(target) => self.clock_events >= target,
+                CaptureTermination::DurationSeconds(seconds) => {
+                    self.first_cycle_position.is_some_and(|first| {
+                        let Some((rate_num, rate_denom, _)) = self.last_timing else {
+                            return false;
+                        };
+                        let elapsed = i128::from(cycle_position) - i128::from(first);
+                        elapsed
+                            >= i128::from(seconds) * i128::from(rate_denom) / i128::from(rate_num)
+                    })
+                }
+            },
         }
     }
 }
@@ -341,22 +355,7 @@ pub(super) fn event_capacity(termination: &CaptureTermination) -> Result<usize, 
     })
 }
 
-/// Settles an interrupted-or-stopped capture: maps the stop reason to the
-/// spec-listed error or assembles the versioned capture file.
-pub(super) fn finish_capture(
-    data: &mut CaptureData,
-    control: &SharedControl,
-    interrupted: bool,
-    request: &CaptureRequest,
-) -> Result<CaptureFile, AppError> {
-    // An interrupt ends the bounded capture early; valid captured events are
-    // retained and reported as a partial capture.
-    if control.stop_reason() == STOP_NONE && interrupted {
-        if data.events.is_empty() {
-            return Err(AppError::NoClockEvents);
-        }
-        control.request_stop(STOP_COMPLETE);
-    }
+pub(super) fn check_stop(control: &SharedControl) -> Result<(), AppError> {
     match control.stop_reason() {
         STOP_COMPLETE => {}
         STOP_OVERFLOW => return Err(AppError::CaptureOverflow),
@@ -381,6 +380,26 @@ pub(super) fn finish_capture(
             });
         }
     }
+    Ok(())
+}
+
+/// Settles an interrupted-or-stopped capture: maps the stop reason to the
+/// spec-listed error or assembles the versioned capture file.
+pub(super) fn finish_capture(
+    data: &mut CaptureData,
+    control: &SharedControl,
+    interrupted: bool,
+    request: &CaptureRequest,
+) -> Result<CaptureFile, AppError> {
+    // An interrupt ends the bounded capture early; valid captured events are
+    // retained and reported as a partial capture.
+    if control.stop_reason() == STOP_NONE && interrupted {
+        if data.events.is_empty() {
+            return Err(AppError::NoClockEvents);
+        }
+        control.request_stop(STOP_COMPLETE);
+    }
+    check_stop(control)?;
     if data.events.is_empty() {
         return Err(AppError::NoClockEvents);
     }
@@ -637,18 +656,20 @@ fn record_control_bytes_at_origin(
     Ok(())
 }
 
-/// Shared per-cycle transport tail: stamps the first position, tracks graph
-/// timing, records the sequence, and checks termination. Used verbatim by
-/// both the stream and filter transports so their semantics cannot diverge.
+/// Parse one graph cycle into the preallocated event buffer.
 pub(super) fn record_cycle(
     data: &mut CaptureData,
     control: &SharedControl,
     sequence: &spa::sys::spa_pod_sequence,
-    cycle_position: i64,
-    rate_num: u32,
-    rate_denom: u32,
-    quantum: u32,
+    timing: super::filter_capture::PositionTiming,
+    _clock_id: u32,
 ) {
+    let super::filter_capture::PositionTiming {
+        cycle_ticks: cycle_position,
+        rate_num,
+        rate_denom,
+        quantum,
+    } = timing;
     data.note_cycle_position(cycle_position);
     data.observe_timing(control, rate_num, rate_denom, quantum);
     if control.stop_reason() != STOP_NONE {
@@ -668,6 +689,24 @@ pub(super) fn record_cycle(
     .is_err()
     {
         control.request_stop(STOP_UNSUPPORTED_FORMAT);
+        return;
+    }
+    #[cfg(feature = "gui")]
+    if let CaptureMode::Monitor { sender, clock } = &mut data.mode {
+        // A boundary marker also covers timing changes in cycles without MIDI.
+        let changed = clock.replace(_clock_id).is_some_and(|old| old != _clock_id)
+            || !data.transitions.is_empty();
+        data.transitions.clear();
+        if changed && sender.push(None).is_err() {
+            control.request_stop(STOP_OVERFLOW);
+            return;
+        }
+        for event in data.events.drain(..) {
+            if event.event == crate::MidiEvent::Clock && sender.push(Some(event)).is_err() {
+                control.request_stop(STOP_OVERFLOW);
+                return;
+            }
+        }
         return;
     }
     if data.termination_reached(cycle_position) {
@@ -735,6 +774,80 @@ mod tests {
     };
     use crate::capture::MidiParser;
     use crate::{CapturedEvent, TimestampMetadata};
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn monitor_forwards_only_clocks_resets_on_graph_changes_and_reports_overflow() {
+        use super::{CaptureData, CaptureMode, STOP_OVERFLOW, record_cycle};
+        use crate::backend::pipewire::filter_capture::PositionTiming;
+        use pipewire::spa::sys;
+        // One aligned SPA control containing Start, Active Sensing and Clock.
+        #[repr(C, align(8))]
+        struct Packet {
+            sequence: sys::spa_pod_sequence,
+            control: sys::spa_pod_control,
+            payload: [u8; 8],
+        }
+        let packet = Packet {
+            sequence: sys::spa_pod_sequence {
+                pod: sys::spa_pod {
+                    size: (size_of::<Packet>() - size_of::<sys::spa_pod>()) as u32,
+                    type_: sys::SPA_TYPE_Sequence,
+                },
+                body: sys::spa_pod_sequence_body { unit: 0, pad: 0 },
+            },
+            control: sys::spa_pod_control {
+                offset: 17,
+                type_: sys::SPA_CONTROL_Midi,
+                value: sys::spa_pod {
+                    size: 3,
+                    type_: sys::SPA_TYPE_Bytes,
+                },
+            },
+            payload: [0xfa, 0xfe, 0xf8, 0, 0, 0, 0, 0],
+        };
+        let (sender, mut rx) = rtrb::RingBuffer::new(2);
+        let mut data = CaptureData::new(
+            CaptureMode::Monitor {
+                sender,
+                clock: None,
+            },
+            3,
+        );
+        let control = SharedControl::new();
+        let mut cycle = |id, quantum| {
+            record_cycle(
+                &mut data,
+                &control,
+                &packet.sequence,
+                PositionTiming {
+                    cycle_ticks: 4096,
+                    rate_num: 1,
+                    rate_denom: 48000,
+                    quantum,
+                },
+                id,
+            );
+        };
+        cycle(1, 128);
+        let event = rx.pop().unwrap().unwrap();
+        assert_eq!(event.event, crate::MidiEvent::Clock);
+        let TimestampMetadata::PipeWire(stamp) = event.timestamp_metadata else {
+            panic!()
+        };
+        assert_eq!(stamp.event_position, 4113);
+        assert!(rx.pop().is_err());
+        for (id, quantum) in [(2, 128), (2, 256)] {
+            cycle(id, quantum);
+            assert!(rx.pop().unwrap().is_none());
+            assert!(rx.pop().unwrap().is_some());
+        }
+        cycle(2, 256);
+        cycle(2, 256);
+        assert_eq!(control.stop_reason(), STOP_NONE);
+        cycle(2, 256);
+        assert_eq!(control.stop_reason(), STOP_OVERFLOW);
+    }
 
     fn assert_send_sync<T: Send + Sync>() {}
 
