@@ -9,7 +9,7 @@ const TEXT: Color32 = Color32::from_rgb(232, 239, 243);
 const MUTED: Color32 = Color32::from_rgb(156, 172, 184);
 pub(super) const GREEN: Color32 = Color32::from_rgb(170, 236, 127);
 pub(super) const BLUE: Color32 = Color32::from_rgb(108, 201, 250);
-const AMBER: Color32 = Color32::from_rgb(255, 187, 105);
+pub(super) const AMBER: Color32 = Color32::from_rgb(255, 187, 105);
 
 fn caption(text: &str) -> RichText {
     RichText::new(text).size(12.0).color(MUTED).strong()
@@ -37,6 +37,13 @@ impl Monitor {
                     ui.label(RichText::new("midijitter").size(23.).strong());
                     ui.add_space(6.);
                     ui.label(caption("MIDI CLOCK   /   24 PPQN"));
+                    ui.add_space(14.);
+                    let tempo = match self.reading.as_ref() {
+                        Reading::Live(r) => format!("{:.2}", r.measured_bpm),
+                        _ => "—".into(),
+                    };
+                    ui.label(RichText::new(tempo).monospace().size(23.));
+                    ui.label(caption("BPM"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (status, color) = match self.reading.as_ref() {
                             Reading::Error(_) => ("ERROR", AMBER),
@@ -61,39 +68,36 @@ impl Monitor {
                     Reading::Live(r) => Some(r.as_ref()),
                     _ => None,
                 };
-                ui.columns(4, |cols| {
-                    for (col, (name, value, unit)) in cols.iter_mut().zip([
-                        ("TEMPO", report.map(|r| r.measured_bpm), "BPM"),
-                        ("PHASE RMS", report.map(|r| r.phase.rms_ns / 1e6), "ms"),
-                        (
-                            "PHASE P99",
-                            report.map(|r| r.phase.p99_absolute_ns / 1e6),
-                            "ms",
-                        ),
-                        (
-                            "PERIOD RMS",
-                            report.map(|r| r.period.rms_error_ns / 1e6),
-                            "ms",
-                        ),
-                    ]) {
-                        col.label(caption(name));
-                        col.horizontal(|ui| {
-                            let number = match value {
-                                Some(v) if unit == "BPM" => format!("{v:.2}"),
-                                Some(v) => format!("{v:.3}"),
-                                None => "—".to_string(),
-                            };
-                            ui.label(RichText::new(number).monospace().size(29.));
-                            ui.label(RichText::new(unit).color(MUTED));
-                        });
-                    }
-                });
+                metrics(ui, report, &mut self.raw);
                 ui.add_space(14.);
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.period, false, "Phase error");
                     ui.selectable_value(&mut self.period, true, "Period error");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(caption("ms   /   relative to fitted clock"));
+                        ui.label(caption(if self.raw {
+                            "Raw   /   ms"
+                        } else {
+                            "Filtered   /   ms"
+                        }));
+                        if self.raw
+                            && let Some(r) = report
+                        {
+                            let excluded = if self.period {
+                                r.exclusions.excluded_from_period_statistics
+                                    - r.startup.transient_events
+                            } else {
+                                r.exclusions.anomalous_events + r.exclusions.duplicate_events
+                            };
+                            if excluded > 0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{excluded} excluded from filtered view"
+                                    ))
+                                    .color(AMBER)
+                                    .size(12.),
+                                );
+                            }
+                        }
                     });
                 });
                 ui.add_space(6.);
@@ -110,7 +114,7 @@ impl Monitor {
                     }
                     _ => "Waiting for MIDI Clock…",
                 };
-                plot(ui, report, self.seconds, self.period, hint);
+                plot(ui, report, self.seconds, self.period, self.raw, hint);
                 ui.add_space(9.);
                 ui.horizontal(|ui| {
                     for (label, value) in [
@@ -142,12 +146,16 @@ impl Monitor {
         let running = self.session.is_some();
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!running, |ui| {
+                let prior = self.input.clone();
                 ui.label(caption("INPUT"));
                 egui::ComboBox::from_id_salt("source")
                     .width((ui.available_width() - 370.).max(205.))
                     .truncate()
                     .selected_text(self.input.label())
                     .show_ui(ui, |ui| {
+                        if let Some(error) = &self.discovery_error {
+                            ui.colored_label(AMBER, error);
+                        }
                         for input in self
                             .ports
                             .iter()
@@ -161,6 +169,10 @@ impl Monitor {
                     });
                 if ui.button("Refresh").clicked() {
                     self.refresh();
+                    self.reading = Default::default();
+                }
+                if self.input != prior {
+                    self.reading = Default::default();
                 }
                 ui.add_space(10.);
                 ui.label(caption("WINDOW"));
@@ -198,7 +210,59 @@ impl Monitor {
     }
 }
 
-fn plot(ui: &mut Ui, report: Option<&AnalysisResult>, seconds: u32, period: bool, hint: &str) {
+fn metrics(ui: &mut Ui, report: Option<&AnalysisResult>, raw: &mut bool) {
+    let values = |raw: bool| {
+        report.map(|r| {
+            let (phase, period) = if raw {
+                (&r.raw_phase, &r.raw_period)
+            } else {
+                (&r.phase, &r.period)
+            };
+            [
+                phase.rms_ns,
+                phase.p99_absolute_ns,
+                phase.minimum_ns.abs().max(phase.maximum_ns.abs()),
+                period.rms_error_ns,
+            ]
+        })
+    };
+    ui.columns(5, |cols| {
+        cols[0].label(caption("JITTER   /   ms"));
+        cols[0].selectable_value(raw, true, "Raw").on_hover_text(
+            "All clocks after startup, including anomalies and duplicate timestamps.",
+        );
+        cols[0]
+            .selectable_value(raw, false, "Filtered")
+            .on_hover_text("Valid clocks and clean one-tick intervals only.");
+        for (col, name) in
+            cols[1..]
+                .iter_mut()
+                .zip(["PHASE RMS", "PHASE P99", "PHASE PEAK", "PERIOD RMS"])
+        {
+            col.vertical_centered(|ui| ui.label(caption(name)));
+        }
+        for show_raw in [true, false] {
+            let row = values(show_raw);
+            let color = if *raw == show_raw { TEXT } else { MUTED };
+            for (i, col) in cols[1..].iter_mut().enumerate() {
+                let value = row.map_or_else(|| "—".into(), |ns| format!("{:.3}", ns[i] / 1e6));
+                col.add_sized(
+                    [col.available_width(), 29.],
+                    egui::Label::new(RichText::new(value).monospace().size(20.).color(color)),
+                );
+            }
+        }
+    });
+}
+
+fn plot(
+    ui: &mut Ui,
+    report: Option<&AnalysisResult>,
+    seconds: u32,
+    period: bool,
+    raw: bool,
+    hint: &str,
+) {
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), (ui.available_height() - 43.).max(95.)),
         Sense::hover(),
@@ -211,20 +275,32 @@ fn plot(ui: &mut Ui, report: Option<&AnalysisResult>, seconds: u32, period: bool
     let mut peak = 0.05_f32;
     if let Some(r) = report {
         let newest = r.rows.last().unwrap().timestamp_ns;
-        for (i, row) in r.rows.iter().enumerate() {
-            let value = if period {
-                if i == 0 || !is_clean_period(&r.rows[i - 1], row) {
+        let rows = &r.rows[r.startup.transient_events..];
+        for (i, row) in rows.iter().enumerate() {
+            let (value, clean) = if period {
+                if i == 0 {
                     continue;
                 }
-                (row.timestamp_ns - r.rows[i - 1].timestamp_ns) as f64 - r.fitted_period_ns
-            } else if is_clean_phase(row) {
-                row.phase_error_ns
+                let before = &rows[i - 1];
+                (
+                    (row.timestamp_ns - before.timestamp_ns) as f64 - r.fitted_period_ns,
+                    is_clean_period(before, row),
+                )
             } else {
-                continue;
+                (row.phase_error_ns, is_clean_phase(row))
             };
+            if !raw && !clean {
+                continue;
+            }
             let ms = (value / 1e6) as f32;
             peak = peak.max(ms.abs());
-            points.push((row.tick_index, (newest - row.timestamp_ns) as f32 / 1e9, ms));
+            points.push((
+                i,
+                (newest - row.timestamp_ns) as f32 / 1e9,
+                ms,
+                clean,
+                row.missing_before,
+            ));
         }
     }
     let base = 10_f32.powf(peak.log10().floor());
@@ -275,18 +351,23 @@ fn plot(ui: &mut Ui, report: Option<&AnalysisResult>, seconds: u32, period: bool
     let mut previous = None;
     let mut nearest = None;
     let hover = response.hover_pos().filter(|p| area.contains(*p));
-    for (tick, age, ms) in points {
+    for (index, age, ms, clean, missing) in points {
         let p = pos2(
             area.right() - area.width() * age / seconds as f32,
             area.center().y - ms / limit * area.height() * 0.5,
         );
         if let Some((last, q)) = previous
-            && tick == last + 1
+            && index == last + 1
+            && (raw || missing == 0)
         {
             painter.line_segment([q, p], Stroke::new(1.35_f32, color));
         }
-        painter.circle_filled(p, 1.45, color);
-        previous = Some((tick, p));
+        if clean {
+            painter.circle_filled(p, 1.45, color);
+        } else {
+            painter.circle_filled(p, 3.5, AMBER);
+        }
+        previous = Some((index, p));
         if let Some(cursor) = hover {
             let dx = (cursor.x - p.x).abs();
             if nearest.is_none_or(|(d, _, _, _)| dx < d) {

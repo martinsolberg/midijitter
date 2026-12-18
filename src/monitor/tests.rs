@@ -107,9 +107,20 @@ fn headless_demo_renders_both_views() {
         window.push(event, now, 5).unwrap();
     }
     app.reading = Arc::new(window.reading(now));
-    assert!(matches!(app.reading.as_ref(), Reading::Live(_)));
-    for (period, width, height) in [(false, 940., 570.), (true, 740., 460.)] {
+    let Reading::Live(report) = app.reading.as_ref() else {
+        panic!("no live demo")
+    };
+    assert_eq!(report.exclusions.anomalous_events, 1);
+    assert_eq!(report.exclusions.inferred_missing_ticks, 0);
+    assert!(report.raw_phase.rms_ns > report.phase.rms_ns);
+    for (period, raw, width, height) in [
+        (false, true, 940., 570.),
+        (true, true, 740., 460.),
+        (false, false, 740., 460.),
+        (true, false, 940., 570.),
+    ] {
         app.period = period;
+        app.raw = raw;
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -122,16 +133,18 @@ fn headless_demo_renders_both_views() {
         assert!(!output.shapes.is_empty());
         let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
         let trace = if period { ui::BLUE } else { ui::GREEN };
-        let vertices = meshes
+        // Count markers in the plot only, excluding the anomaly counter.
+        let mut colors = meshes
             .iter()
             .filter_map(|mesh| match &mesh.primitive {
                 egui::epaint::Primitive::Mesh(m) => Some(&m.vertices),
                 _ => None,
             })
             .flatten()
-            .filter(|v| v.color == trace)
-            .count();
-        assert!(vertices >= 240, "expected a trace in the selected color");
+            .filter(|v| v.pos.y < height - 60. && v.pos.y > 265.)
+            .map(|v| v.color);
+        assert!(colors.clone().filter(|c| *c == trace).count() >= 240);
+        assert_eq!(colors.any(|c| c == ui::AMBER), raw);
     }
 }
 
@@ -156,4 +169,44 @@ fn demo_worker_publishes_successive_snapshots_and_stops() {
     let latest = session.latest.clone();
     drop(session);
     assert_eq!(Arc::strong_count(&latest), 1);
+}
+
+#[test]
+fn kernel_timestamps_drive_live_window_independently_of_delivery() {
+    let mut window = Window::default();
+    let now = Instant::now();
+    for n in 0..200 {
+        let mut event = sample(n);
+        event.timestamp_metadata = TimestampMetadata::Alsa(crate::AlsaTimestamp {
+            absolute_ns: 9_000_000_000_000_000
+                + i128::from(n) * 20_000_000
+                + if n == 150 { 5_000_000 } else { 0 },
+            clock: "monotonic-raw".into(),
+            timestamped_read: true,
+        });
+        window.push(event, now, 2).unwrap();
+    }
+    let Reading::Live(r) = window.reading(now) else {
+        panic!("expected a kernel fit")
+    };
+    assert_eq!(r.rows.len(), 101);
+    assert!((r.measured_bpm - 125.).abs() < 1e-6);
+    assert!(r.phase.rms_ns < 1.);
+    assert!((r.raw_phase.maximum_ns - 5_000_000.).abs() < 1.);
+    assert_eq!(r.exclusions.inferred_missing_ticks, 0);
+    assert!(matches!(
+        window.reading(now + Duration::from_secs(1)),
+        Reading::Silent
+    ));
+}
+
+#[test]
+fn monitor_rejects_userspace_alsa_timestamps() {
+    let mut event = sample(0);
+    event.timestamp_metadata = TimestampMetadata::Alsa(crate::AlsaTimestamp {
+        absolute_ns: 42,
+        clock: "userspace-monotonic-raw".into(),
+        timestamped_read: false,
+    });
+    assert!(Window::default().push(event, Instant::now(), 5).is_err());
 }

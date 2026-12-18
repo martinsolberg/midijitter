@@ -52,6 +52,8 @@ The binary is `target/release/midijitter`. No JACK, desktop, or DAW required.
 
 Build with the `gui` feature on a Wayland or X11 desktop. The demo uses a
 simulated 120 BPM clock and runs without a PipeWire daemon or MIDI device.
+It adds 5 ms of delay to one tick every ten seconds, starting at 2.5 seconds.
+The simulated background jitter also contributes to the displayed peak.
 
 ```bash
 cargo build --locked --release --features gui
@@ -61,22 +63,41 @@ cargo build --locked --release --features gui
 
 ![Five seconds of simulated MIDI Clock phase error in the desktop monitor](docs/monitor.png)
 
-1. Select one PipeWire MIDI output from **Input**, choose a 2, 5, 10 or 30
+1. Choose a **PipeWire** or **ALSA RawMIDI** source under **Input**, select a 2, 5, 10 or 30
    second window, then press **Start**. Use **Refresh** to rescan ports.
    For manual routing, choose **Manual routing**, press **Start** and connect
    one clock source to `midijitter-monitor:input_1` in your patchbay.
 2. Send MIDI Clock (`0xF8`). The monitor confirms eight plausible intervals
    before showing the first fit. Switch between **Phase error** and
    **Period error** while running. Hover over a sample to read its value.
-3. Press **Stop** to release the filter and change inputs or window length.
+3. Select **Raw** or **Filtered** to change the plotted data. Both rows of
+   statistics remain visible. Amber points on the raw trace mark observations
+   excluded from the filtered view.
+4. Press **Stop** to release the input and change sources or window length.
    Monitoring keeps no capture file. Use `record` for a reproducible benchmark.
 
-The monitor refits the clock about ten times per second. Tempo, jitter
-statistics and event counts describe the current window. Phase error measures
-each valid tick against the fit. Period error measures each clean one-tick
-interval against the fitted period. The plot uses milliseconds and scales
-the vertical axis automatically. A moving fit can absorb slow drift, so a
-longer offline capture can give different results.
+Both rows use the same fitted clock, updated about ten times per second.
+**Phase RMS**, **Phase P99** and **Phase peak** describe the timing error of
+individual clocks. Peak is the largest absolute error. **Period RMS** measures
+the error in the interval between adjacent clocks against one fitted period.
+
+- **Raw** includes all received clocks after startup and every adjacent interval.
+  A missing tick produces a long interval. The phase fit preserves the inferred
+  tick positions, so a gap need not cause a lasting phase shift.
+- **Filtered** includes valid clocks and clean one-tick intervals. If a late tick
+  is followed by a short interval that brings the clock back on schedule, the
+  classifier can retain the tick's position while excluding the anomaly and
+  both adjacent intervals. Counts describe the current window.
+
+The plot autoscales in milliseconds. A moving fit can absorb slow drift.
+See the [comparison with takt4](docs/jitter-measurement-comparison.txt)
+for the test results and the limits of each timestamp source.
+
+**ALSA RawMIDI** requires kernel timestamps from `CLOCK_MONOTONIC_RAW`.
+Bytes in the same read share one timestamp. The monitor never falls back to
+userspace timestamps. A device may be busy if another client already owns it.
+Use **Stop** and **Refresh** to switch sources. Monitoring one device at a
+time avoids combining different timestamp origins.
 
 The PipeWire callback forwards graph timestamps through a preallocated ring.
 Analysis and rendering run outside that callback. A graph clock, rate or
@@ -176,6 +197,10 @@ anomaly details are also included in the text report, JSON, and CSV. Anomalous
 events are preserved in the capture and excluded from clean statistics
 explicitly. Captures with graph-rate or quantum transitions are preserved but
 rejected from analysis (v0.1).
+
+Single-stream text and JSON reports include both populations. In JSON,
+`phase` and `period` retain the filtered values, and `raw_phase` and
+`raw_period` provide their raw counterparts.
 
 JSON and CSV retain every analyzed clock row. Each row records its event
 disposition (`Valid`, `StartupTransient`, `Duplicate`, or `Anomalous`) and its

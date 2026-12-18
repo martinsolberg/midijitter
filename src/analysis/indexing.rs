@@ -62,18 +62,45 @@ pub(crate) fn classify<'a>(
     let mut last_included_event = events[0];
     let mut last_included_tick_index = 0;
 
-    for event in &events[1..] {
+    let mut recovering = false;
+    for (index, &event) in events.iter().enumerate().skip(1) {
         let raw_interval = (event.timestamp_ns - previous_event.timestamp_ns) as f64;
         let duplicate = raw_interval <= 0.0;
         let interval = (event.timestamp_ns - last_included_event.timestamp_ns) as f64;
         let ratio = interval / period_ns;
         let rounded = ratio.round() as i64;
-        let is_missing_multiple = rounded >= 2 && (ratio - rounded as f64).abs() <= tolerance;
+        // An isolated displaced clock can make a long/short pair spanning
+        // two ticks. Keep its slot but exclude it from the fit. Anchor the
+        // next event against the previous valid clock, not the displaced one.
+        let recovery = recovering;
         let is_normal = rounded == 1 && (ratio - 1.0).abs() <= tolerance;
-        let included = !duplicate && (is_missing_multiple || is_normal);
+        recovering = !is_normal
+            && !duplicate
+            && !recovery
+            && rows
+                .last()
+                .is_some_and(|r| r.disposition == EventDisposition::Valid)
+            && (0.5..2.0).contains(&ratio)
+            && events.get(index + 1).is_some_and(|next| {
+                let following = (next.timestamp_ns - event.timestamp_ns) as f64 / period_ns;
+                following > 0.0
+                    && (ratio - 1.0) * (following - 1.0) < 0.0
+                    && (ratio + following - 2.0).abs() <= tolerance
+            });
+        let is_missing_multiple =
+            !recovering && !recovery && rounded >= 2 && (ratio - rounded as f64).abs() <= tolerance;
+        let included = !duplicate && (is_missing_multiple || is_normal || recovery);
         let anomalous = !duplicate && !included;
-        let step = if included { rounded } else { 0 };
-        let tick_index = if included {
+        let step = if recovering || recovery {
+            1
+        } else if included {
+            rounded
+        } else {
+            0
+        };
+        let tick_index = if recovery {
+            last_included_tick_index + 2
+        } else if included {
             last_included_tick_index + step
         } else if anomalous {
             last_included_tick_index + 1
@@ -91,7 +118,7 @@ pub(crate) fn classify<'a>(
             } else {
                 EventDisposition::Anomalous
             },
-            interval_disposition: if duplicate {
+            interval_disposition: if duplicate || recovery {
                 IntervalDisposition::Anomalous
             } else if is_missing_multiple {
                 IntervalDisposition::Missing {

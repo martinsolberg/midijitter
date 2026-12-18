@@ -1,7 +1,7 @@
 mod ui;
 mod window;
 
-use crate::backend::{CaptureBackend, MidiSource, pipewire};
+use crate::backend::{CaptureBackend, MidiSource, alsa, pipewire};
 use crate::simulate::{SimulateConfig, generate};
 use crate::{AppError, CapturedEvent, TimestampMetadata};
 use eframe::egui;
@@ -23,7 +23,13 @@ impl Input {
         match self {
             Self::Demo => "Demo clock  ·  120 BPM".into(),
             Self::Manual => "Manual routing  ·  PipeWire".into(),
-            Self::Port(port) => format!("{}  ·  port {}", port.display_name, port.port_id),
+            Self::Port(port) => match &port.alsa_device {
+                Some(id) => format!("ALSA RawMIDI  ·  {id}  ·  {}", port.display_name),
+                None => format!(
+                    "PipeWire  ·  {}  ·  port {}",
+                    port.display_name, port.port_id
+                ),
+            },
         }
     }
 }
@@ -47,6 +53,19 @@ impl Session {
             let publish = |reading| *output.lock().unwrap() = Arc::new(reading);
             let result = if input == Input::Demo {
                 demo(&cancel, seconds, publish)
+            } else if let Input::Port(MidiSource {
+                alsa_device: Some(device),
+                ..
+            }) = &input
+            {
+                alsa::monitor(device, &cancel, |events| {
+                    let now = Instant::now();
+                    for event in events.drain(..) {
+                        window.push(event, now, seconds)?;
+                    }
+                    publish(window.reading(now));
+                    Ok(())
+                })
             } else {
                 let source = match input {
                     Input::Port(source) => Some(source),
@@ -65,7 +84,17 @@ impl Session {
                 })
             };
             if let Err(error) = result {
-                publish(Reading::Error(error.to_string()));
+                let message = match error {
+                    AppError::AlsaTimestampUnsupported => {
+                        "This device does not support kernel timestamps. Choose another input."
+                            .into()
+                    }
+                    AppError::AlsaBusy { .. } => format!(
+                        "{error}. Another client may own this port. Try its PipeWire input."
+                    ),
+                    _ => error.to_string(),
+                };
+                publish(Reading::Error(message));
             }
         });
         Self {
@@ -86,7 +115,7 @@ impl Drop for Session {
 }
 
 fn demo_events() -> Result<Vec<CapturedEvent>, AppError> {
-    Ok(generate(SimulateConfig {
+    let mut events = generate(SimulateConfig {
         bpm: 120.0,
         duration_s: 60,
         jitter_std_ns: 180_000.0,
@@ -97,7 +126,17 @@ fn demo_events() -> Result<Vec<CapturedEvent>, AppError> {
         drift_per_second: 0.0,
         seed: 42,
     })?
-    .events)
+    .events;
+    // Displace an existing clock by 5 ms every ten seconds at 48 kHz.
+    // The next clock remains on schedule, illustrating both populations.
+    for event in events.iter_mut().skip(120).step_by(480) {
+        if let TimestampMetadata::PipeWire(stamp) = &mut event.timestamp_metadata {
+            stamp.event_position += 240;
+            stamp.cycle_position += 240;
+            event.timestamp_ns += 5_000_000;
+        }
+    }
+    Ok(events)
 }
 
 fn demo(stop: &AtomicBool, seconds: u32, publish: impl Fn(Reading)) -> Result<(), AppError> {
@@ -132,6 +171,7 @@ struct Monitor {
     session: Option<Session>,
     reading: Arc<Reading>,
     period: bool,
+    raw: bool,
     discovery_error: Option<String>,
 }
 
@@ -144,6 +184,7 @@ impl Monitor {
             session: None,
             reading: Arc::default(),
             period: false,
+            raw: true,
             discovery_error: None,
         };
         if demo {
@@ -156,9 +197,18 @@ impl Monitor {
     }
 
     fn refresh(&mut self) {
-        let result = pipewire::PipeWireBackend.enumerate();
-        self.discovery_error = result.as_ref().err().map(ToString::to_string);
-        self.ports = result.unwrap_or_default();
+        self.ports.clear();
+        let mut errors = Vec::new();
+        for result in [
+            pipewire::PipeWireBackend.enumerate(),
+            alsa::AlsaRawBackend.enumerate(),
+        ] {
+            match result {
+                Ok(ports) => self.ports.extend(ports),
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        self.discovery_error = (!errors.is_empty()).then(|| errors.join(" · "));
         if let Input::Port(selected) = &self.input
             && !self.ports.contains(selected)
         {

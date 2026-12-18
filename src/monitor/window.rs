@@ -20,38 +20,54 @@ pub(super) enum Reading {
 #[derive(Default)]
 pub(super) struct Window {
     events: VecDeque<CapturedEvent>,
-    origin: Option<i64>,
+    origin: Option<TimestampMetadata>,
     last_arrival: Option<Instant>,
     locked: bool,
     sequence: u64,
 }
 
 impl Window {
-    /// Wall time is only used for the idle indicator. All measurements use
-    /// the sample position (including the MIDI control's intra-cycle offset).
+    /// Wall time only drives the idle indicator. Keep the native epoch of
+    /// each source and subtract before converting to floating point.
     pub fn push(
         &mut self,
         mut event: CapturedEvent,
         now: Instant,
         seconds: u32,
     ) -> Result<(), AppError> {
-        let TimestampMetadata::PipeWire(stamp) = &event.timestamp_metadata else {
-            return Err(AppError::InvalidCapture("expected graph timestamps".into()));
+        let origin = self
+            .origin
+            .get_or_insert_with(|| event.timestamp_metadata.clone());
+        let ns = match (&event.timestamp_metadata, &*origin) {
+            (TimestampMetadata::PipeWire(stamp), TimestampMetadata::PipeWire(first)) => {
+                relative_ns(
+                    stamp.event_position,
+                    first.event_position,
+                    stamp.rate_num,
+                    stamp.rate_denom,
+                )?
+            }
+            (TimestampMetadata::Alsa(stamp), TimestampMetadata::Alsa(first))
+                if stamp.timestamped_read && first.timestamped_read =>
+            {
+                stamp
+                    .absolute_ns
+                    .checked_sub(first.absolute_ns)
+                    .ok_or(AppError::TimestampArithmeticOverflow)?
+            }
+            _ => {
+                return Err(AppError::InvalidCapture(
+                    "inconsistent live timestamp source".into(),
+                ));
+            }
         };
-        let origin = *self.origin.get_or_insert(stamp.event_position);
-        let ns = relative_ns(
-            stamp.event_position,
-            origin,
-            stamp.rate_num,
-            stamp.rate_denom,
-        )?;
         if self
             .events
             .back()
             .is_some_and(|last| (ns - last.timestamp_ns).abs() >= IDLE.as_nanos() as i128)
         {
             *self = Self::default();
-            self.origin = Some(stamp.event_position);
+            self.origin = Some(event.timestamp_metadata.clone());
             event.timestamp_ns = 0;
         } else {
             event.timestamp_ns = ns;

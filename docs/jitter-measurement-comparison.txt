@@ -1,0 +1,132 @@
+MIDI Clock jitter measurement in midijitter and takt4
+18 December 2026
+
+Question
+--------
+
+Which reading best describes the incoming MIDI Clock signal? This comparison
+covers timestamp acquisition and jitter measurement. Link output quality is
+outside its scope.
+
+Original revisions
+  midijitter  f06a1bf5afcf3e87440a2d5148ccc12bcd74a46c
+  takt4       adc3d6c1aded9b245ba7949b8eab5d0521925d81
+
+Conclusion
+----------
+
+For a PipeWire application, prefer the graph timestamps. For a measurement
+closer to the hardware, try kernel-timestamped ALSA RawMIDI. For the delay
+variation experienced by an RtMidi consumer, takt4's callback timestamps
+answer that question directly. A wire-level reference would be needed to
+establish which software path most closely reproduces physical arrival times.
+
+The original midijitter analysis handled dropped ticks well, but could hide
+a large, genuine timing excursion in its summary. takt4's diagnostic exposed
+the excursion, but a dropped tick distorted its fit. The two measurements
+agreed on a clean stream with small random timing errors.
+
+Timestamp acquisition
+---------------------
+
+midijitter uses the PipeWire graph cycle position plus the event sample offset.
+At 48 kHz one sample is about 20.83 microseconds. A callback that runs late
+can still recover the position supplied by the graph. The interface, driver
+and ALSA-to-PipeWire bridge can already have introduced timing variation.
+
+takt4 stamps an event on the Link host clock as its RtMidi callback begins,
+before taking the hub mutex. Its microsecond units give fine resolution.
+Variable delivery and thread scheduling delays can still affect the reading.
+A constant delay disappears into the fitted intercept in both analyses.
+
+For investigating the physical signal, the original order of preference was
+a direct electrical measurement, kernel-timestamped ALSA RawMIDI, PipeWire
+graph timestamps, then callback timestamps. This is a working hypothesis.
+USB transfer batching and driver timestamp placement can affect both Linux
+paths. Bytes in one ALSA timestamped read share a timestamp.
+
+What was compared
+-----------------
+
+takt4-cli midi-in reports gap statistics and least-squares phase residuals
+for approximately one-second blocks and the entire run. It numbers received
+ticks consecutively and computes BPM from the mean gap. Its separate live
+TickFit follower uses 48 accepted ticks, rejects isolated excursions with an
+adaptive threshold of at least 1 ms after warm-up, and can restart its fit
+on a sustained change. The follower does not supply the diagnostic RMS.
+
+midijitter estimates an initial period from the median positive interval,
+assigns tick indices, and iteratively fits a straight line through valid
+clocks. It derives BPM from the slope. The default interval tolerance is
+20 percent of a tick, about 4.17 ms at 120 BPM.
+
+Synthetic comparison before the changes
+---------------------------------------
+
+The same timestamps were passed directly to midijitter analyze and a C++
+harness compiling takt4's midi-in measure function and TickFit. The table
+uses the diagnostic's whole-run result. These tests do not exercise actual
+MIDI hardware, drivers, callback scheduling, or a Link session.
+
+The input was five seconds at 120 BPM and 24 PPQN, with 240 scheduled
+ticks. Ideal tick i occurred at i * 1000000 / 48 microseconds. For the delay
+and loss cases, tick 120 (zero-based) was moved or deleted. Other ticks
+remained on the grid. For the Gaussian case, average the ideal timestamps
+with the first 240 relative timestamps from midijitter simulate at 120 BPM,
+5 seconds, 200 us jitter standard deviation and seed 42. Round the resulting
+timestamps to the nearest microsecond. midijitter used PipeWire startup
+cadence and received the microsecond timestamps converted to nanoseconds.
+
+Phase RMS in milliseconds, rounded
+
+  Disturbance                    midijitter filtered    takt4 midi-in
+  Gaussian jitter, 0.100 ms              0.102               0.102
+  One tick 2 ms late                     0.129               0.129
+  One tick 5 ms late                     0.0003              0.322
+  One tick missing                       0.0003              5.208
+
+With the 5 ms delay, midijitter excluded the anomalous tick and incorrectly
+inferred a missing tick from the gap between valid observations. Its anomaly
+detail retained the 5 ms error. With one actual omission, midijitter inferred
+the missing tick and kept the tempo at 120 BPM. takt4's diagnostic reported
+119.498 BPM because subsequent ticks had shifted by one index.
+
+Follow-up after the changes
+---------------------------
+
+Repeating the same test with the revised midijitter analyzer gave these
+results. Raw and filtered values share one fitted clock and tick numbering.
+Raw statistics use every received clock after startup and all adjacent gaps.
+No observation is fabricated for a missing tick.
+
+  Disturbance              Raw phase RMS   Filtered phase RMS   Missing
+  Gaussian jitter              0.102             0.102             0
+  One tick 2 ms late           0.129             0.129             0
+  One tick 5 ms late           0.323             0.0003            0
+  One tick missing             0.0003            0.0003            1
+
+The delayed tick now occupies its slot when the following interval
+compensates. It remains an anomaly. Its raw peak is 5 ms. The small raw RMS
+difference from takt4 comes from using the filtered fit as the reference.
+The actual omission raises raw period RMS to 1.350 ms and leaves the
+remaining phase observations aligned. A single spike can fall outside P99,
+so inspect peak and event counts as well as RMS.
+
+Timing alone cannot distinguish every possible combination of a missing
+clock, a duplicate and a delayed delivery. To compare hardware paths, hold
+the clock source and tempo constant, repeat equal-duration captures under
+idle and busy conditions and compare both populations and counts. Separate
+runs cannot establish the exact contribution of any one component.
+
+Source references
+-----------------
+
+https://github.com/martinsolberg/midijitter/tree/f06a1bf5afcf3e87440a2d5148ccc12bcd74a46c
+  src/backend/pipewire/timing.rs
+  src/backend/alsa/capture.rs
+  src/analysis/indexing.rs, fit.rs and jitter.rs
+
+https://github.com/Fohdeesha/takt4/tree/adc3d6c1aded9b245ba7949b8eab5d0521925d81
+  src/core/midi/midi_input_hub.cpp
+  src/cli/midi_in.cpp
+  src/core/timing/tick_fit.hpp and tick_fit.cpp

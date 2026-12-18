@@ -172,6 +172,63 @@ pub(super) fn record(request: CaptureRequest) -> Result<CaptureFile, AppError> {
     })
 }
 
+/// Live measurements require kernel timestamps. Never fall back to the
+/// worker's wake-up time, even when the device rejects timestamped reads.
+#[cfg(feature = "gui")]
+pub(crate) fn monitor(
+    device: &str,
+    stop: &AtomicBool,
+    refresh: impl FnMut(&mut Vec<CapturedEvent>) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let mut handle = Rawmidi::new(device, Direction::Capture, true)
+        .map_err(|error| map_open_error(&error, device))?;
+    let clock = configure_clock(&mut handle, device, false)?;
+    monitor_reads(
+        device,
+        stop,
+        |buffer| read_chunk(&handle, buffer, clock),
+        refresh,
+    )
+}
+
+#[cfg(feature = "gui")]
+fn monitor_reads(
+    device: &str,
+    stop: &AtomicBool,
+    mut read: impl FnMut(&mut [u8]) -> Result<(i128, usize), ReadOutcome>,
+    mut refresh: impl FnMut(&mut Vec<CapturedEvent>) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let mut parser = MidiParser::default();
+    let mut buffer = [0_u8; READ_BUFFER_BYTES];
+    let mut events = Vec::with_capacity(4096);
+    let mut updated = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        match read(&mut buffer) {
+            Ok((_, 0)) | Err(ReadOutcome::Retry) => std::thread::sleep(POLL_INTERVAL),
+            Err(ReadOutcome::Interrupted) => {}
+            Err(ReadOutcome::Failed(error)) => return Err(map_capture_error(&error, device)),
+            Ok((absolute_ns, length)) => {
+                record_alsa_bytes(
+                    &mut parser,
+                    &mut events,
+                    &buffer[..length],
+                    absolute_ns,
+                    AlsaClock::MonotonicRaw,
+                    true,
+                )?;
+            }
+        }
+        // Refresh on silence too, so a stopped clock clears the display.
+        if updated.elapsed() >= Duration::from_millis(100) {
+            events.retain(|event| event.event == crate::MidiEvent::Clock);
+            refresh(&mut events)?;
+            events.clear();
+            updated = Instant::now();
+        }
+    }
+    Ok(())
+}
+
 enum ReadOutcome {
     Retry,
     Interrupted,
@@ -472,5 +529,65 @@ mod tests {
             true,
         );
         assert!(matches!(result, Err(crate::AppError::CaptureOverflow)));
+    }
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod monitor_tests {
+    use super::*;
+
+    #[test]
+    fn live_reader_filters_transport_preserves_batches_and_refreshes_on_silence() {
+        let stop = AtomicBool::new(false);
+        let mut sent = false;
+        let mut refreshed = 0;
+        monitor_reads(
+            "fake",
+            &stop,
+            |buffer| {
+                if sent {
+                    return Err(ReadOutcome::Retry);
+                }
+                sent = true;
+                buffer[..5].copy_from_slice(&[0xfa, 0xf8, 0xfe, 0xf8, 0xfc]);
+                Ok((1_234_567_890, 5))
+            },
+            |events| {
+                if refreshed == 0 {
+                    assert_eq!(events.len(), 2);
+                    for event in events {
+                        assert_eq!(event.event, crate::MidiEvent::Clock);
+                        let TimestampMetadata::Alsa(stamp) = &event.timestamp_metadata else {
+                            panic!()
+                        };
+                        assert!(stamp.timestamped_read);
+                        assert_eq!(stamp.absolute_ns, 1_234_567_890);
+                    }
+                } else {
+                    assert!(events.is_empty());
+                    stop.store(true, Ordering::Release);
+                }
+                refreshed += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(refreshed, 2);
+    }
+
+    #[test]
+    fn live_disconnect_is_an_error() {
+        let result = monitor_reads(
+            "fake",
+            &AtomicBool::new(false),
+            |_| {
+                Err(ReadOutcome::Failed(alsa::Error::new(
+                    "snd_rawmidi_tread",
+                    -libc::ENODEV,
+                )))
+            },
+            |_| Ok(()),
+        );
+        assert!(matches!(result, Err(AppError::AlsaDisconnected)));
     }
 }

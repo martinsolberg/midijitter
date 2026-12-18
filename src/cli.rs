@@ -20,7 +20,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Open the continuous PipeWire MIDI Clock monitor.
+    /// Open the continuous PipeWire and ALSA RawMIDI clock monitor.
     #[cfg(feature = "gui")]
     Monitor {
         /// Start with a synthetic 120 BPM clock, without connecting to PipeWire.
