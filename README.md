@@ -3,7 +3,7 @@
 This project is an experimental, vibe coded Linux CLI tool for measuring and analyzing
 timing jitter in MIDI Clock streams. It captures MIDI 1.0 Timing Clock messages 
 (`0xF8`, 24 PPQN) with kernel/graph timing, fits an ideal clock, and reports
-phase and period jitter.
+phase and period jitter. An optional desktop monitor displays jitter continuously.
 
 midijitter is an **engineering and benchmarking tool**, not a general MIDI
 utility. It measures the timing stability of MIDI Clock events as presented at
@@ -35,7 +35,7 @@ metadata, so captures can be re-analyzed later.
 - Rust (current stable, e.g. via rustup) and the C dev headers:
 
 ```bash
-sudo apt install build-essential pkg-config libpipewire-0.3-dev libspa-0.2-dev libasound2-dev
+sudo apt install build-essential pkg-config libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev libfontconfig-dev
 ```
 
 ## Build
@@ -47,6 +47,42 @@ cargo build --release
 The binary is `target/release/midijitter`. No JACK, desktop, or DAW required.
 
 ## Usage
+
+### Live monitor (optional GUI)
+
+Build with the `gui` feature on a Wayland or X11 desktop. The demo uses a
+simulated 120 BPM clock and runs without a PipeWire daemon or MIDI device.
+
+```bash
+cargo build --locked --release --features gui
+./target/release/midijitter monitor --demo
+./target/release/midijitter monitor
+```
+
+![Five seconds of simulated MIDI Clock phase error in the desktop monitor](docs/monitor.png)
+
+1. Select one PipeWire MIDI output from **Input**, choose a 2, 5, 10 or 30
+   second window, then press **Start**. Use **Refresh** to rescan ports.
+   For manual routing, choose **Manual routing**, press **Start** and connect
+   one clock source to `midijitter-monitor:input_1` in your patchbay.
+2. Send MIDI Clock (`0xF8`). The monitor confirms eight plausible intervals
+   before showing the first fit. Switch between **Phase error** and
+   **Period error** while running. Hover over a sample to read its value.
+3. Press **Stop** to release the filter and change inputs or window length.
+   Monitoring keeps no capture file. Use `record` for a reproducible benchmark.
+
+The monitor refits the clock about ten times per second. Tempo, jitter
+statistics and event counts describe the current window. Phase error measures
+each valid tick against the fit. Period error measures each clean one-tick
+interval against the fitted period. The plot uses milliseconds and scales
+the vertical axis automatically. A moving fit can absorb slow drift, so a
+longer offline capture can give different results.
+
+The PipeWire callback forwards graph timestamps through a preallocated ring.
+Analysis and rendering run outside that callback. A graph clock, rate or
+quantum change starts a fresh window. A second without clocks clears stale
+readings and the monitor waits for cadence again. Buffer overflow stops the
+session with an error. The analysis window holds up to 4,096 clocks.
 
 ### List MIDI sources
 
@@ -239,8 +275,9 @@ first event are startup transients.
 
 ```bash
 cargo test
+cargo test --features gui
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
 The capture backends live behind a `CaptureBackend` trait; analysis is fully

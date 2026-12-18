@@ -20,6 +20,13 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Open the continuous PipeWire MIDI Clock monitor.
+    #[cfg(feature = "gui")]
+    Monitor {
+        /// Start with a synthetic 120 BPM clock, without connecting to PipeWire.
+        #[arg(long)]
+        demo: bool,
+    },
     /// List available MIDI source ports.
     Devices {
         #[arg(long, value_enum, default_value_t = Backend::Pipewire)]
@@ -154,6 +161,8 @@ enum Backend {
 
 pub fn run() -> Result<(), AppError> {
     match Cli::parse().command {
+        #[cfg(feature = "gui")]
+        Command::Monitor { demo } => crate::monitor::run(demo),
         Command::Devices { backend } => run_devices(backend),
         Command::Record {
             backend,

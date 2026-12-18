@@ -51,8 +51,18 @@ pub fn analyze(
         return Err(AppError::GraphRateTransitionUnsupported);
     }
 
-    let clock_events: Vec<_> = capture
-        .events
+    let startup_cadence = options
+        .startup_cadence
+        .unwrap_or_else(|| if capture.backend == "pipewire" { 8 } else { 0 });
+    analyze_events(&capture.events, options, startup_cadence)
+}
+
+pub(crate) fn analyze_events(
+    events: &[crate::CapturedEvent],
+    options: AnalysisOptions,
+    startup_cadence: usize,
+) -> Result<AnalysisResult, AppError> {
+    let clock_events: Vec<_> = events
         .iter()
         .filter(|event| event.event == MidiEvent::Clock)
         .collect();
@@ -63,9 +73,6 @@ pub fn analyze(
     }
 
     let initial_period = indexing::initial_period(&clock_events)?;
-    let startup_cadence = options
-        .startup_cadence
-        .unwrap_or_else(|| if capture.backend == "pipewire" { 8 } else { 0 });
     let anchor = indexing::find_live_anchor(
         &clock_events,
         initial_period,
@@ -116,7 +123,7 @@ pub fn analyze(
             return jitter::build_result(
                 &indexed,
                 fit,
-                capture.events.len(),
+                events.len(),
                 startup_cadence,
                 initial_period,
             );

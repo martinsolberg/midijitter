@@ -2,6 +2,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[cfg(feature = "gui")]
+    #[error("monitor failed: {0}")]
+    Monitor(String),
+
     #[error("unsupported capture format version {0}")]
     UnsupportedCaptureFormat(u32),
 
