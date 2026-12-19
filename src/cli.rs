@@ -20,6 +20,35 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Capture one ALSA input and a different PipeWire input concurrently.
+    Diagnose {
+        /// RawMIDI selector (hw:card,device,subdevice). Kernel timestamps required.
+        #[arg(long)]
+        alsa: String,
+        /// Exact PipeWire MIDI port name or stable identity from devices.
+        #[arg(long)]
+        pipewire: String,
+        /// Seconds to analyze after warmup.
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=1800))]
+        duration: u64,
+        /// Additional startup seconds to record and omit from the report.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(0..=60))]
+        warmup: u64,
+        /// New directory for both captures, timing trace and report.
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[command(flatten)]
+        spikes: SpikeOptions,
+    },
+    /// Report raw phase spikes from a single saved v1 capture as JSON.
+    Spikes {
+        capture: PathBuf,
+        /// Skip an initial duration on the capture timeline, e.g. 5s.
+        #[arg(long, default_value = "0")]
+        settle: String,
+        #[command(flatten)]
+        spikes: SpikeOptions,
+    },
     /// Open the continuous PipeWire and ALSA RawMIDI clock monitor.
     #[cfg(feature = "gui")]
     Monitor {
@@ -152,6 +181,13 @@ enum Command {
     },
 }
 
+#[derive(Debug, clap::Args)]
+struct SpikeOptions {
+    /// Comma-separated positive absolute phase thresholds in milliseconds.
+    #[arg(long, value_delimiter = ',', default_value = "0.5,1,2")]
+    thresholds_ms: Vec<f64>,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Backend {
     Pipewire,
@@ -161,6 +197,30 @@ enum Backend {
 
 pub fn run() -> Result<(), AppError> {
     match Cli::parse().command {
+        Command::Diagnose {
+            alsa,
+            pipewire,
+            duration,
+            warmup,
+            output_dir,
+            spikes,
+        } => crate::diagnostics::run(
+            &alsa,
+            &pipewire,
+            duration,
+            warmup,
+            &output_dir,
+            spikes.thresholds_ms,
+        ),
+        Command::Spikes {
+            capture,
+            settle,
+            spikes,
+        } => crate::diagnostics::replay(
+            &capture,
+            crate::simulate::parse_duration_ns(&settle)? as i128,
+            spikes.thresholds_ms,
+        ),
         #[cfg(feature = "gui")]
         Command::Monitor { demo } => crate::monitor::run(demo),
         Command::Devices { backend } => run_devices(backend),

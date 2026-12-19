@@ -29,7 +29,7 @@ pub const TIMESTAMP_METHOD_USERSPACE: &str = "userspace-timestamped read (CLOCK_
 
 /// Which clock produced the absolute ALSA timestamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AlsaClock {
+pub(crate) enum AlsaClock {
     MonotonicRaw,
     Userspace,
 }
@@ -44,21 +44,40 @@ impl AlsaClock {
 }
 
 pub(super) fn record(request: CaptureRequest) -> Result<CaptureFile, AppError> {
-    let device = request.source.alsa_device.clone().ok_or_else(|| {
-        AppError::InvalidCapture("selected source is not an ALSA RawMIDI device".to_owned())
-    })?;
-    let event_capacity = event_capacity(&request.termination)?;
-
-    let mut handle = Rawmidi::new(&device, Direction::Capture, true)
-        .map_err(|error| map_open_error(&error, &device))?;
-    let clock = configure_clock(&mut handle, &device, request.allow_userspace_timestamps)?;
-
+    let input = open(&request)?;
     let interrupted = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&interrupted))
             .map_err(|error| AppError::SignalHandler(error.to_string()))?;
     }
 
+    read_input(request, input, &interrupted, None)
+}
+
+pub(crate) fn open(request: &CaptureRequest) -> Result<(Rawmidi, AlsaClock), AppError> {
+    let device = request.source.alsa_device.clone().ok_or_else(|| {
+        AppError::InvalidCapture("selected source is not an ALSA RawMIDI device".to_owned())
+    })?;
+
+    let mut handle = Rawmidi::new(&device, Direction::Capture, true)
+        .map_err(|error| map_open_error(&error, &device))?;
+    let clock = configure_clock(&mut handle, &device, request.allow_userspace_timestamps)?;
+
+    Ok((handle, clock))
+}
+
+/// In a diagnostic session the PipeWire driver owns the deadline. Old ALSA
+/// timestamps buffered before opening must not shorten the shared window.
+pub(crate) fn read_input(
+    request: CaptureRequest,
+    (handle, clock): (Rawmidi, AlsaClock),
+    interrupted: &AtomicBool,
+    mut observations: Option<&mut Vec<i128>>,
+) -> Result<CaptureFile, AppError> {
+    use alsa::poll::Descriptors;
+    let device = request.source.stable_identity();
+    let event_capacity = event_capacity(&request.termination)?;
+    let mut descriptors = handle.get().map_err(|e| map_capture_error(&e, &device))?;
     let duration_ns = match request.termination {
         CaptureTermination::DurationSeconds(seconds) => i128::from(seconds)
             .checked_mul(NANOSECONDS_PER_SECOND)
@@ -92,7 +111,8 @@ pub(super) fn record(request: CaptureRequest) -> Result<CaptureFile, AppError> {
         {
             break;
         }
-        if let Some(first) = first_absolute_ns
+        if observations.is_none()
+            && let Some(first) = first_absolute_ns
             && duration_ns > 0
             && last_absolute_ns - first >= duration_ns
         {
@@ -105,7 +125,11 @@ pub(super) fn record(request: CaptureRequest) -> Result<CaptureFile, AppError> {
         let (absolute_ns, length) = match read_chunk(&handle, &mut buffer, clock) {
             Ok(chunk) => chunk,
             Err(ReadOutcome::Retry) => {
-                std::thread::sleep(POLL_INTERVAL);
+                match alsa::poll::poll(&mut descriptors, 20) {
+                    Ok(_) => {}
+                    Err(e) if alsa_errno(&e) == libc::EINTR => {}
+                    Err(e) => return Err(map_capture_error(&e, &device)),
+                }
                 continue;
             }
             Err(ReadOutcome::Interrupted) => {
@@ -123,6 +147,10 @@ pub(super) fn record(request: CaptureRequest) -> Result<CaptureFile, AppError> {
             continue;
         }
 
+        let observed = observations
+            .as_ref()
+            .map(|_| monotonic_raw_now())
+            .transpose()?;
         let before = events.len();
         if record_alsa_bytes(
             &mut parser,
@@ -135,6 +163,9 @@ pub(super) fn record(request: CaptureRequest) -> Result<CaptureFile, AppError> {
         .is_err()
         {
             return Err(AppError::CaptureOverflow);
+        }
+        if let (Some(times), Some(now)) = (&mut observations, observed) {
+            times.resize(events.len(), now);
         }
         clock_events += events[before..]
             .iter()

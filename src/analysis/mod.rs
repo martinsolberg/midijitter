@@ -51,9 +51,11 @@ pub fn analyze(
         return Err(AppError::GraphRateTransitionUnsupported);
     }
 
-    let startup_cadence = options
-        .startup_cadence
-        .unwrap_or_else(|| if capture.backend == "pipewire" { 8 } else { 0 });
+    let default_cadence = match capture.backend.as_str() {
+        "pipewire" | "alsa-raw" => 8,
+        _ => 0,
+    };
+    let startup_cadence = options.startup_cadence.unwrap_or(default_cadence);
     analyze_events(&capture.events, options, startup_cadence)
 }
 

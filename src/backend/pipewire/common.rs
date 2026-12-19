@@ -29,7 +29,8 @@ pub(super) const STOP_STREAM_ERROR: u8 = 7;
 /// [`SharedControl`]. Reclaimed by the main thread after callbacks stop.
 pub(super) struct CaptureData {
     parser: MidiParser,
-    events: Vec<CapturedEvent>,
+    pub(super) events: Vec<CapturedEvent>,
+    pub(super) cycles: Option<Vec<crate::diagnostics::Cycle>>,
     clock_events: u64,
     transitions: Vec<GraphTransition>,
     last_timing: Option<(u32, u32, u32)>,
@@ -82,6 +83,7 @@ pub(super) struct SharedControl {
     event_count: AtomicU64,
     streamed: AtomicBool,
     error: Mutex<Option<String>>,
+    pub(super) server_version: std::sync::OnceLock<String>,
 }
 
 impl CaptureData {
@@ -89,6 +91,7 @@ impl CaptureData {
         Self {
             parser: MidiParser::default(),
             events: Vec::with_capacity(event_capacity),
+            cycles: None,
             clock_events: 0,
             transitions: Vec::with_capacity(TRANSITION_CAPACITY),
             last_timing: None,
@@ -294,6 +297,7 @@ impl SharedControl {
             event_count: AtomicU64::new(0),
             streamed: AtomicBool::new(false),
             error: Mutex::new(None),
+            server_version: std::sync::OnceLock::new(),
         }
     }
 
@@ -416,7 +420,7 @@ pub(super) fn finish_capture(
         application_version: env!("CARGO_PKG_VERSION").to_owned(),
         environment: EnvironmentMetadata {
             operating_system: std::env::consts::OS.to_owned(),
-            pipewire_version: None,
+            pipewire_version: control.server_version.get().cloned(),
         },
         transitions: std::mem::take(&mut data.transitions),
         events: std::mem::take(&mut data.events),
