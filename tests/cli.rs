@@ -695,3 +695,63 @@ fn record_reports_unavailable_pipewire() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn spikes_replays_a_v1_capture_with_custom_thresholds() {
+    let path = temp_path("spikes-alsa.json");
+    let mut capture: midijitter::CaptureFile = serde_json::from_str(&alsa_capture_json()).unwrap();
+    let idx = capture.events.len() / 2;
+    capture.events[idx].timestamp_ns += 1_500_000;
+    capture.write_to_file(&path).unwrap();
+    let output = binary()
+        .arg("spikes")
+        .arg(&path)
+        .args(["--thresholds-ms", "2,0.5,1"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["thresholds"][0]["above_ms"], 0.5);
+    assert_eq!(report["thresholds"][1]["clocks"], 1);
+    assert_eq!(report["thresholds"][2]["clocks"], 0);
+    assert_eq!(
+        report["history"][0]["sequence"],
+        capture.events[idx].sequence
+    );
+    assert!(report["history"][0].get("observed_raw_ns").is_none());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn diagnose_validates_options_before_opening_inputs() {
+    for args in [
+        ["--duration", "0"],
+        ["--thresholds-ms", "NaN"],
+        ["--warmup", "99"],
+    ] {
+        let dir = temp_path("invalid-session");
+        let output = binary()
+            .args([
+                "diagnose",
+                "--alsa",
+                "hw:0,0,0",
+                "--pipewire",
+                "test",
+                "--output-dir",
+            ])
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!dir.exists());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(args[0][2..].split('-').next().unwrap())
+        );
+    }
+}

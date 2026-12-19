@@ -27,7 +27,7 @@ impl PipeWireBackend {
     }
 }
 
-#[cfg(feature = "gui")]
 mod monitor;
+pub(crate) use monitor::diagnose;
 #[cfg(feature = "gui")]
 pub(crate) use monitor::monitor;

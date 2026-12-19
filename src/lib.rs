@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod backend;
 pub mod capture;
 pub mod cli;
+mod diagnostics;
 pub mod error;
 pub mod output;
 pub mod plot;

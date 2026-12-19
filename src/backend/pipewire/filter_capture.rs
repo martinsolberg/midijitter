@@ -589,6 +589,20 @@ fn process_filter_buffer(
     // SAFETY: capture data is owned by the callback side while the graph
     // runs; the main-loop thread only touches the Sync control block.
     let data = unsafe { &mut *shared.data };
+    if let Some(cycles) = &mut data.cycles {
+        if cycles.len() == cycles.capacity() {
+            shared.control.request_stop(super::common::STOP_OVERFLOW);
+            return;
+        }
+        let Some(cycle) = crate::diagnostics::Cycle::sample(&position.clock, data.events.len())
+        else {
+            shared
+                .control
+                .request_stop(super::common::STOP_TIMESTAMP_ERROR);
+            return;
+        };
+        cycles.push(cycle);
+    }
     record_cycle(data, &shared.control, sequence, timing, position.clock.id);
 }
 

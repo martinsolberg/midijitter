@@ -63,7 +63,7 @@ pub enum AppError {
     #[error("PipeWire timestamp arithmetic overflowed")]
     TimestampArithmeticOverflow,
 
-    #[error("PipeWire capture buffer capacity was exhausted")]
+    #[error("capture buffer capacity was exhausted")]
     CaptureOverflow,
 
     #[error("PipeWire could not negotiate an application/control MIDI stream: {detail}")]
