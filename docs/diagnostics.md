@@ -9,7 +9,7 @@ both selectors first, since card numbers and port identities can change.
 midijitter devices --backend alsa-raw
 midijitter devices --backend pipewire
 midijitter diagnose --alsa hw:3,0,0 \
-  --pipewire "Scarlett 18i20 USB: MIDI 1 (capture)" \
+  --pipewire "<PipeWire source name>" \
   --duration 600 --warmup 5 --thresholds-ms 0.5,1,2 \
   --output-dir measurements/idle-A
 ```
@@ -65,7 +65,7 @@ midijitter spikes measurements/idle-A/pipewire.json --settle 5s --thresholds-ms 
 
 Avoid subtracting independently normalized capture times or assuming equal
 sequence numbers identify the same clock. The app does not measure the
-Octatrack's send time, absolute DIN latency or Bitwig's internal timing.
+the source's send time, absolute DIN latency or the DAW's internal timing.
 For the four-run comparison see [Receiver test protocol](receiver-test.md).
 
 ## Measure round-trip latency
