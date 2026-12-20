@@ -13,7 +13,7 @@ reconnecting a device.
 ### PipeWire
 
 ```bash
-midijitter record --source "MIDI Dispatch: MIDI 1 (capture)" \
+midijitter record --source "<PipeWire source name>" \
   --duration 125 --output pipewire.json
 ```
 
