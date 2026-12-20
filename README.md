@@ -42,7 +42,7 @@ Or record and analyze a capture, replacing the source with a name from
 `devices`
 
 ```bash
-./target/release/midijitter record --source "MIDI Dispatch: MIDI 1 (capture)" --duration 60 --output capture.json
+./target/release/midijitter record --source "<PipeWire source name>" --duration 60 --output capture.json
 ./target/release/midijitter analyze capture.json
 ```
 
