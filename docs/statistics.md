@@ -3,7 +3,7 @@
 MIDI Clock sends 24 timing messages (`0xF8`) per quarter note. At 120 BPM
 that is 48 ticks per second, or **20.833 ms between ticks**. midijitter fits
 a straight line through valid tick positions and timestamps to estimate the
-tempo and starting time. A steady 119.98 BPM clock can have almost zero jitter.
+tempo and starting time.
 
 **Phase error** is how early (negative) or late (positive) a tick arrived
 relative to that grid. **Period error** is the interval since the previous
